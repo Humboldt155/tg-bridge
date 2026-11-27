@@ -1,0 +1,79 @@
+#!/usr/bin/python3 -I
+"""Хук Claude Code: передаёт событие мосту Telegram. Всегда выходит с кодом 0."""
+
+import json
+import os
+import signal
+import socket
+import sys
+
+TIMEOUT_SECONDS = 0.5
+# Общий предел: хук не должен задерживать Claude Code дольше секунды при любых сбоях.
+DEADLINE_SECONDS = 0.9
+
+
+def socket_path() -> str:
+    return os.environ.get("TG_BRIDGE_SOCKET") or f"/run/user/{os.getuid()}/tg-bridge/bridge.sock"
+
+
+def parent_pid(pid: int) -> int:
+    with open(f"/proc/{pid}/stat", "rb") as stat_file:
+        stat = stat_file.read()
+    # Имя процесса в скобках может содержать пробелы и скобки, поэтому режем по последней ")".
+    return int(stat[stat.rindex(b")") + 2 :].split()[1])
+
+
+PRINT_FLAGS = frozenset({b"-p", b"--print"})
+
+
+def is_claude(pid: int, *, args: list[bytes]) -> bool:
+    names = args[:1]
+    try:
+        names.append(os.readlink(f"/proc/{pid}/exe").encode())
+    except OSError:
+        pass
+    return any(name.endswith(b"claude") for name in names)
+
+
+def has_silent_ancestor() -> bool:
+    """Предок с --channels — это manager со своим чатом. Предок `claude -p` — неинтерактивный
+    запуск из сессии: он наследует HERDR_PANE_ID, но его ходы к теме не относятся."""
+    pid = os.getppid()
+    seen: set[int] = set()
+    while pid > 1 and pid not in seen:
+        seen.add(pid)
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as cmdline_file:
+                args = cmdline_file.read().split(b"\0")
+            if b"--channels" in args:
+                return True
+            if PRINT_FLAGS.intersection(args) and is_claude(pid, args=args):
+                return True
+            pid = parent_pid(pid)
+        except (OSError, ValueError, IndexError):
+            return False
+    return False
+
+
+def main() -> None:
+    pane_id = os.environ.get("HERDR_PANE_ID")
+    if not pane_id or has_silent_ancestor():
+        return
+    event = json.loads(sys.stdin.buffer.read())
+    if not isinstance(event, dict) or "agent_id" in event:
+        return
+    payload = json.dumps({"type": "hook", "pane_id": pane_id, "event": event}, ensure_ascii=False)
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+        client.settimeout(TIMEOUT_SECONDS)
+        client.connect(socket_path())
+        client.sendall(payload.encode() + b"\n")
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGALRM, lambda *_: os._exit(0))
+    signal.setitimer(signal.ITIMER_REAL, DEADLINE_SECONDS)
+    try:
+        main()
+    except BaseException:
+        pass
+    os._exit(0)

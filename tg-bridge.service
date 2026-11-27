@@ -1,0 +1,17 @@
+# Служба пользователя: мост между темами Telegram и сессиями Claude Code в Herdr.
+# Установка и проверка — README.md проекта.
+[Unit]
+Description=tg-bridge: мост между темами Telegram и сессиями Claude Code в Herdr
+
+[Service]
+WorkingDirectory=%h/Workspace/tg-bridge
+ExecStart=%h/Workspace/tg-bridge/.venv/bin/python -m tg_bridge
+# В окружении служб пользователя нет ~/.local/bin, а там лежит herdr.
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+# Каталог /run/user/<uid>/tg-bridge для сокета; systemd создаёт его при старте и убирает при остановке.
+RuntimeDirectory=tg-bridge
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

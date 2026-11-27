@@ -1,0 +1,101 @@
+#!/usr/bin/python3 -I
+"""Подключает хук моста tg-bridge к событиям Claude Code в settings.json.
+
+Остальное содержимое файла не меняет. Повторный запуск ничего не меняет.
+"""
+
+import argparse
+import json
+import os
+import shlex
+import stat
+import sys
+from pathlib import Path
+from typing import NoReturn
+
+HOOK_COMMAND = shlex.quote(str(Path(__file__).resolve().parent / "tg-bridge-hook"))
+TIMEOUT_SECONDS = 5
+TOOL_MATCHER = "AskUserQuestion|ExitPlanMode"
+EVENTS = {
+    "SessionStart": None,
+    "SessionEnd": None,
+    "UserPromptSubmit": None,
+    "Stop": None,
+    "PermissionRequest": None,
+    "PreToolUse": TOOL_MATCHER,
+    "PostToolUse": TOOL_MATCHER,
+}
+
+
+def fail(message: str) -> NoReturn:
+    print(message, file=sys.stderr)
+    sys.exit(1)
+
+
+def is_installed(entries: list) -> bool:
+    return any(
+        isinstance(entry, dict)
+        and any(
+            isinstance(hook, dict) and hook.get("command") == HOOK_COMMAND
+            for hook in entry.get("hooks") or []
+        )
+        for entry in entries
+    )
+
+
+def bridge_entry(matcher: str | None) -> dict:
+    entry: dict = {}
+    if matcher is not None:
+        entry["matcher"] = matcher
+    entry["hooks"] = [{"type": "command", "command": HOOK_COMMAND, "timeout": TIMEOUT_SECONDS}]
+    return entry
+
+
+def write_atomically(path: Path, text: str) -> None:
+    # Обрыв посреди записи не должен оставить настройки Claude Code испорченными.
+    temp_path = path.with_name(path.name + ".tmp")
+    temp_path.write_text(text, encoding="utf-8")
+    if path.exists():
+        os.chmod(temp_path, stat.S_IMODE(path.stat().st_mode))
+    os.replace(temp_path, path)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Подключить хук моста tg-bridge к Claude Code")
+    parser.add_argument(
+        "--settings",
+        type=Path,
+        default=Path.home() / ".claude" / "settings.json",
+        help="файл настроек Claude Code (по умолчанию ~/.claude/settings.json)",
+    )
+    path = parser.parse_args().settings
+
+    try:
+        text = path.read_text(encoding="utf-8") if path.exists() else ""
+        settings = json.loads(text) if text.strip() else {}
+    except (OSError, ValueError) as error:
+        fail(f"Не удалось прочитать {path}: {error}")
+    if not isinstance(settings, dict):
+        fail(f"{path}: ожидался объект JSON")
+    hooks = settings.setdefault("hooks", {})
+    if not isinstance(hooks, dict):
+        fail(f"{path}: ключ hooks должен быть объектом")
+
+    added: list[str] = []
+    for event, matcher in EVENTS.items():
+        entries = hooks.setdefault(event, [])
+        if not isinstance(entries, list):
+            fail(f"{path}: hooks.{event} должен быть списком")
+        if not is_installed(entries):
+            entries.append(bridge_entry(matcher))
+            added.append(event)
+
+    if not added:
+        print(f"Хук моста уже подключён ко всем событиям в {path}")
+        return
+    write_atomically(path, json.dumps(settings, indent=2, ensure_ascii=False) + "\n")
+    print(f"В {path} добавлен хук {HOOK_COMMAND} для событий: {', '.join(added)}")
+
+
+if __name__ == "__main__":
+    main()

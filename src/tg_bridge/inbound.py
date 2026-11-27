@@ -1,0 +1,555 @@
+import asyncio
+import re
+from datetime import timedelta
+from functools import partial
+from pathlib import Path
+
+from tg_bridge.attachments import attachment_path, safe_suffix, shrink_image, transcribe
+from tg_bridge.config import Settings
+from tg_bridge.context import BridgeContext
+from tg_bridge.delivery import (
+    adopt_live_agent,
+    deliver_pending,
+    deliver_prompt,
+    deliver_text,
+    mark_led_by_telegram,
+    post_screen,
+    reply_in_topic,
+    send_screen,
+)
+from tg_bridge.herdr import HerdrError
+from tg_bridge.outbound import send_answer
+from tg_bridge.ports import IncomingCallback, IncomingMessage, TopicRenamed
+from tg_bridge.prompts import (
+    build_stored,
+    close_question,
+    custom_option_count,
+    decode_callback,
+    has_open_question_message,
+    post_prompt,
+)
+from tg_bridge.richtext import RichText, pack_messages, plain
+from tg_bridge.routing import newest_session, topic_name, with_note
+from tg_bridge.state import Project, Session
+
+# Команда — только первый токен вида `/имя` или `/имя@бот`: путь `/home/u/x` — обычный текст.
+# Двоеточие и точка — для команд плагинов Claude Code: `/superpowers:brainstorming`.
+_COMMAND = re.compile(r"^(/[A-Za-z][A-Za-z0-9_:.-]*)(@[A-Za-z0-9_]+)?(?=\s|$)")
+KEYS_FORMAT = "Формат: /keys <клавиши>, например /keys down enter"
+CLOSED_SESSION = "Сессия закрыта"
+CLOSED_QUESTION = "Вопрос уже закрыт"
+# После простоя Telegram отдаёт накопленные за сутки сообщения: печатать их в сессию поздно.
+STALE_MESSAGE_AGE = timedelta(minutes=5)
+STALE_MESSAGE_REPLY = "Мост не работал, когда пришло это сообщение. Повтори его"
+UNSUPPORTED_ATTACHMENT = "Этот тип вложения мост не передаёт"
+MODE_COMMANDS = ("/away", "/back")
+AWAY_MODE_LINE = "Режим: ушёл"
+
+_STATUS_NAMES = {
+    "working": "работает",
+    "idle": "закончил",
+    "done": "закончил",
+    "blocked": "ждёт ответа",
+    "unknown": "неизвестно",
+}
+
+__all__ = [
+    "deliver_text",
+    "handle_update",
+    "is_allowed",
+    "is_mode_command",
+    "normalize_command",
+    "status_summary",
+]
+
+
+def is_allowed(
+    update: IncomingMessage | IncomingCallback | TopicRenamed, *, settings: Settings
+) -> bool:
+    return update.chat_id == settings.group_chat_id and update.user_id == settings.user_id
+
+
+def normalize_command(text: str) -> str:
+    """В группе Telegram дописывает к команде имя бота: `/away@my_bot` → `/away`."""
+    return _COMMAND.sub(r"\1", text, count=1)
+
+
+def _command_name(text: str) -> str | None:
+    """Имя команды в нижнем регистре (`/away`) или None, если строка — не команда."""
+    command = _COMMAND.match(text)
+    return command.group(1).lower() if command else None
+
+
+def is_mode_command(message: IncomingMessage) -> bool:
+    """Сообщение без вложений, текст которого — `/away` или `/back` (регистр и имя бота не важны).
+
+    Порядок проверок тот же, что в `handle_update`: вложение с подписью-командой командой
+    не считается.
+    """
+    if message.unsupported or _has_attachment(message) or not message.text:
+        return False
+    return _command_name(normalize_command(message.text)) in MODE_COMMANDS
+
+
+async def handle_update(
+    ctx: BridgeContext, update: IncomingMessage | IncomingCallback | TopicRenamed
+) -> None:
+    if not is_allowed(update, settings=ctx.settings):
+        return
+    if isinstance(update, IncomingMessage) and _is_stale(ctx, message=update):
+        # Тема может быть главной или непривязанной, поэтому отвечаем по номеру темы.
+        await ctx.messenger.send_text(
+            thread_id=update.thread_id,
+            rich=plain(STALE_MESSAGE_REPLY),
+            reply_to=update.message_id,
+        )
+        return
+    if _is_phone_activity(update):
+        # Тихое включение: без сводки и досылки прежних ответов, в отличие от /away.
+        ctx.state.away = True
+    try:
+        match update:
+            case TopicRenamed():
+                _on_topic_renamed(ctx, renamed=update)
+            case IncomingCallback():
+                await _on_callback(ctx, callback=update)
+            case IncomingMessage() if update.unsupported or _has_attachment(update):
+                await _on_attachment(ctx, message=update)
+            case IncomingMessage(text=str() as text) if text:
+                text = normalize_command(text)
+                # Режим переключают из любой темы: с телефона удобнее там, где читаешь.
+                if update.thread_id is None or _command_name(text) in MODE_COMMANDS:
+                    await _on_bridge_command(ctx, text=text, thread_id=update.thread_id)
+                else:
+                    await _on_project_topic(ctx, message=update, text=text)
+            case IncomingMessage():
+                pass
+    except HerdrError as error:
+        # Без этого пользователь не узнал бы, что команда не сработала.
+        await ctx.messenger.send_text(
+            thread_id=update.thread_id,
+            rich=plain(f"Ошибка Herdr: {error}"),
+            reply_to=update.message_id if isinstance(update, IncomingMessage) else None,
+        )
+    finally:
+        ctx.save()
+
+
+def _is_phone_activity(update: IncomingMessage | IncomingCallback | TopicRenamed) -> bool:
+    """Сообщение в теме проекта или нажатие кнопки: пользователь ведёт работу с телефона.
+
+    Главная тема (/status) и команды режима сами режим не переключают.
+    """
+    match update:
+        case IncomingCallback():
+            return True
+        case IncomingMessage(thread_id=int()):
+            return not is_mode_command(update)
+        case _:
+            return False
+
+
+def _is_stale(ctx: BridgeContext, *, message: IncomingMessage) -> bool:
+    return message.date is not None and ctx.now() - message.date > STALE_MESSAGE_AGE
+
+
+async def status_summary(ctx: BridgeContext) -> RichText:
+    lines: list[str] = []
+    for agent in await ctx.terminal.list_agents():
+        project = ctx.state.projects.get(str(agent.cwd))
+        name = (
+            project.name
+            if project is not None
+            else topic_name(cwd=agent.cwd, workspace_root=ctx.settings.workspace_root)
+        )
+        line = f"{name} — {_STATUS_NAMES[agent.status]} — {agent.title}"
+        if agent.pane_id not in ctx.state.sessions:
+            line += " (без моста)"
+        lines.append(line)
+    lines.append(AWAY_MODE_LINE if ctx.state.away else "Режим: за Mac")
+    return plain("\n".join(lines))
+
+
+async def _on_bridge_command(ctx: BridgeContext, *, text: str, thread_id: int | None) -> None:
+    """Команды моста. Ответ — в ту тему, где написана команда."""
+    match _command_name(text):
+        case "/away":
+            ctx.state.away = True
+            # Сводка по всем проектам нужна в главной теме; в теме проекта она только шумит.
+            reply = await status_summary(ctx) if thread_id is None else plain(AWAY_MODE_LINE)
+            await _send_to_thread(ctx, thread_id=thread_id, rich=reply)
+            finished = {
+                agent.pane_id
+                for agent in await ctx.terminal.list_agents()
+                if agent.status in ("idle", "done")
+            }
+            for session in list(ctx.state.sessions.values()):
+                if session.open_question is not None:
+                    # Панель с вопросом ждёт ответа, а не закончила: шлём вопрос, а не ответ.
+                    await ctx.dispatcher.submit(
+                        key=str(session.cwd), job=partial(_post_open_question, ctx, session)
+                    )
+                # Сессия, которую вели из Telegram, уже прислала этот ответ в тему.
+                elif (
+                    session.pane_id in finished
+                    and session.last_answer
+                    and not session.led_by_telegram
+                ):
+                    await ctx.dispatcher.submit(
+                        key=str(session.cwd), job=partial(send_answer, ctx, session, silent=True)
+                    )
+        case "/back":
+            ctx.state.return_to_terminal()
+            await _send_to_thread(
+                ctx, thread_id=thread_id, rich=plain("Режим «за Mac»: темы молчат")
+            )
+        case "/status":
+            await _send_to_thread(ctx, thread_id=thread_id, rich=await status_summary(ctx))
+        case _:
+            await _send_to_thread(
+                ctx, thread_id=thread_id, rich=plain("Команды: /away, /back, /status")
+            )
+
+
+async def _post_open_question(ctx: BridgeContext, session: Session) -> None:
+    # Проверяем в очереди проекта: пока задача ждала, на вопрос могли ответить в терминале
+    # или его уже прислал предыдущий /away.
+    question = session.open_question
+    if question is not None and not has_open_question_message(
+        ctx.state.prompts.values(), pane_id=session.pane_id
+    ):
+        await post_prompt(
+            ctx, session, build_stored(pane_id=session.pane_id, question=question), silent=True
+        )
+
+
+async def _send_to_thread(ctx: BridgeContext, *, thread_id: int | None, rich: RichText) -> None:
+    await ctx.messenger.send_text(thread_id=thread_id, rich=rich)
+
+
+def _project_by_thread(ctx: BridgeContext, *, thread_id: int) -> Project | None:
+    return next(
+        (project for project in ctx.state.projects.values() if project.thread_id == thread_id),
+        None,
+    )
+
+
+def _on_topic_renamed(ctx: BridgeContext, *, renamed: TopicRenamed) -> None:
+    # Имя нужно, чтобы пересоздать удалённую тему, подписать вкладку Herdr и файл ответа.
+    project = _project_by_thread(ctx, thread_id=renamed.thread_id)
+    if project is not None:
+        project.name = renamed.name
+
+
+async def _on_project_topic(ctx: BridgeContext, *, message: IncomingMessage, text: str) -> None:
+    assert message.thread_id is not None
+    project = _project_by_thread(ctx, thread_id=message.thread_id)
+    if project is None:
+        await ctx.messenger.send_text(
+            thread_id=message.thread_id,
+            rich=plain("Тема не привязана к проекту"),
+            reply_to=message.message_id,
+        )
+        return
+
+    cwd = project.cwd
+    command = _command_name(text)
+    if command is None:
+        await _deliver_plain_text(ctx, cwd=cwd, text=text, message_id=message.message_id)
+        return
+
+    args = text.split()[1:]
+    match command:
+        case "/screen":
+            await _pane_command(ctx, project=project, message_id=message.message_id, keys=None)
+        case "/esc":
+            await _pane_command(ctx, project=project, message_id=message.message_id, keys=["escape"])
+        case "/keys":
+            keys = [key.lower() for key in args]
+            if keys:
+                await _pane_command(ctx, project=project, message_id=message.message_id, keys=keys)
+            else:
+                await reply_in_topic(
+                    ctx, cwd=cwd, rich=plain(KEYS_FORMAT), message_id=message.message_id
+                )
+        case _:
+            await deliver_prompt(
+                ctx, cwd=cwd, text=text, message_id=message.message_id, keep_if_missing=False
+            )
+
+
+async def _deliver_plain_text(
+    ctx: BridgeContext, *, cwd: Path, text: str, message_id: int
+) -> None:
+    """Обычный текст темы: свой вариант при открытом вопросе, иначе ход в панель."""
+    newest = newest_session(ctx.state.sessions.values(), cwd=cwd)
+    option_count = custom_option_count(newest.open_question) if newest else None
+    if newest is not None and option_count is not None and await _is_blocked(
+        ctx, pane_id=newest.pane_id
+    ):
+        await _custom_option(
+            ctx,
+            cwd=cwd,
+            session=newest,
+            option_count=option_count,
+            text=text,
+            message_id=message_id,
+        )
+        return
+    if newest is not None and option_count is not None:
+        # Вопрос закрыли на Mac без хука (Esc): текст — обычный ход, а не свой вариант.
+        await close_question(ctx, session=newest)
+    await deliver_text(ctx, cwd=cwd, text=with_note(text), message_id=message_id)
+
+
+class _AttachmentError(Exception):
+    """Текст ошибки показывается пользователю в теме."""
+
+
+def _has_attachment(message: IncomingMessage) -> bool:
+    return bool(message.voice_file_id or message.photo_file_id or message.document_file_id)
+
+
+async def _on_attachment(ctx: BridgeContext, *, message: IncomingMessage) -> None:
+    if message.thread_id is None:
+        await _send_to_thread(ctx, thread_id=None, rich=plain("Команды: /away, /back, /status"))
+        return
+    project = _project_by_thread(ctx, thread_id=message.thread_id)
+    if project is None:
+        await ctx.messenger.send_text(
+            thread_id=message.thread_id,
+            rich=plain("Тема не привязана к проекту"),
+            reply_to=message.message_id,
+        )
+        return
+    if message.unsupported:
+        # Анимация приходит вместе с document: проверяем до скачивания.
+        await reply_in_topic(
+            ctx, cwd=project.cwd, rich=plain(UNSUPPORTED_ATTACHMENT), message_id=message.message_id
+        )
+        return
+    try:
+        text = await _attachment_text(ctx, message=message, cwd=project.cwd)
+    except _AttachmentError as error:
+        await reply_in_topic(
+            ctx, cwd=project.cwd, rich=plain(str(error)), message_id=message.message_id
+        )
+        return
+    # Текст вложения — не команда, даже если расшифровка или подпись начинается с «/».
+    await _deliver_plain_text(ctx, cwd=project.cwd, text=text, message_id=message.message_id)
+
+
+async def _download(ctx: BridgeContext, *, file_id: str, dest: Path) -> None:
+    try:
+        dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        await ctx.messenger.download_file(file_id=file_id, dest=dest)
+    except Exception as error:  # любая причина сбоя должна дойти до пользователя
+        raise _AttachmentError(f"Не удалось скачать вложение: {error}") from error
+
+
+async def _attachment_text(ctx: BridgeContext, *, message: IncomingMessage, cwd: Path) -> str:
+    inbox = ctx.settings.inbox_dir
+    caption = message.text or ""
+    if message.voice_file_id:
+        audio = attachment_path(
+            inbox=inbox, message_id=message.message_id, suffix=".oga", now=ctx.now()
+        )
+        await _download(ctx, file_id=message.voice_file_id, dest=audio)
+        try:
+            transcript = await transcribe(
+                audio=audio, script=ctx.settings.transcribe_script, lock=ctx.transcribe_lock
+            )
+        except (RuntimeError, OSError) as error:
+            raise _AttachmentError(f"Не удалось расшифровать: {str(error)[:1000]}") from error
+        if not transcript:
+            raise _AttachmentError("Не удалось расшифровать: пустой результат")
+        for part in pack_messages([plain(f"🎤 {transcript}")]):
+            await ctx.messenger.send_text(
+                thread_id=message.thread_id,
+                rich=part,
+                silent=True,
+                reply_to=message.message_id,
+            )
+        return transcript
+    if message.photo_file_id:
+        original = attachment_path(
+            inbox=inbox, message_id=message.message_id, suffix=".jpg", now=ctx.now()
+        )
+        await _download(ctx, file_id=message.photo_file_id, dest=original)
+        try:
+            shrunk = await asyncio.to_thread(shrink_image, src=original)
+        except Exception as error:  # битая картинка, DecompressionBombError и т.п.
+            raise _AttachmentError(f"Не удалось обработать фото: {error}") from error
+        line = f"[фото: {shrunk}]"
+    else:
+        assert message.document_file_id is not None
+        # Имя пользователя в путь не попадает: только проверенное расширение.
+        saved = attachment_path(
+            inbox=inbox,
+            message_id=message.message_id,
+            suffix=safe_suffix(filename=message.document_name),
+            now=ctx.now(),
+        )
+        await _download(ctx, file_id=message.document_file_id, dest=saved)
+        line = f"[файл: {saved}]"
+    return f"{caption}\n{line}" if caption else line
+
+
+async def _is_blocked(ctx: BridgeContext, *, pane_id: str) -> bool:
+    """Диалог ещё на экране, только если Herdr видит панель в ожидании ответа."""
+    agents = await ctx.terminal.list_agents()
+    return any(agent.pane_id == pane_id and agent.status == "blocked" for agent in agents)
+
+
+async def _custom_option(
+    ctx: BridgeContext,
+    *,
+    cwd: Path,
+    session: Session,
+    option_count: int,
+    text: str,
+    message_id: int,
+) -> None:
+    """Свой вариант ответа: пункт «Type something.» идёт сразу за вариантами вопроса.
+
+    Это ответ на вопрос, а не новый ход: UserPromptSubmit не придёт, поэтому без приписки
+    и без записи в pending_prompts. Ход продолжается по ответу из темы — ведёт Telegram.
+    """
+    pane_id = session.pane_id
+    # Перевод строки в поле ответа отправил бы ответ раньше времени.
+    one_line = " ".join(text.splitlines())
+    sent = (
+        await ctx.terminal.send_keys(pane_id=pane_id, keys=[str(option_count + 1)])
+        and await ctx.terminal.send_text(pane_id=pane_id, text=one_line)
+        and await ctx.terminal.send_keys(pane_id=pane_id, keys=["enter"])
+    )
+    if sent:
+        mark_led_by_telegram(session=session, text=None)
+        # Вопрос отвечен: его кнопки больше не должны нажимать что-то в следующем диалоге.
+        await close_question(ctx, session=session)
+        await ctx.messenger.set_reaction(message_id=message_id, emoji="👀")
+    else:
+        await reply_in_topic(ctx, cwd=cwd, rich=plain("Сессии нет"), message_id=message_id)
+
+
+async def _pane_command(
+    ctx: BridgeContext, *, project: Project, message_id: int, keys: list[str] | None
+) -> None:
+    """`keys=None` — снимок экрана, иначе нажать клавиши."""
+    session = newest_session(ctx.state.sessions.values(), cwd=project.cwd)
+    if session is None:
+        found = False
+    elif keys is None:
+        found = await send_screen(
+            ctx, cwd=project.cwd, pane_id=session.pane_id, message_id=message_id
+        )
+    else:
+        found = await ctx.terminal.send_keys(pane_id=session.pane_id, keys=keys)
+    if not found:
+        await reply_in_topic(ctx, cwd=project.cwd, rich=plain("Сессии нет"), message_id=message_id)
+
+
+async def _on_callback(ctx: BridgeContext, *, callback: IncomingCallback) -> None:
+    # Telegram принимает один ответ на нажатие: каждая ветка отвечает ровно один раз.
+    action = decode_callback(callback.data)
+    if action is None:
+        await ctx.messenger.answer_callback(callback_id=callback.callback_id)
+        return
+    match action.kind:
+        case "launch":
+            # Отвечаем сразу: запуск Claude длится до 90 с, а Telegram ждёт ответ недолго.
+            await ctx.messenger.answer_callback(callback_id=callback.callback_id)
+            await ctx.messenger.clear_keyboard(message_id=callback.message_id)
+            assert action.thread_id is not None
+            project = _project_by_thread(ctx, thread_id=action.thread_id)
+            if project is None:
+                await ctx.messenger.send_text(
+                    thread_id=callback.thread_id, rich=plain("Тема не привязана к проекту")
+                )
+                return
+            await _launch(ctx, project=project)
+        case "keys":
+            await _press_keys(ctx, callback=callback, pane_id=action.pane_id, keys=action.keys)
+        case "screen":
+            session = ctx.state.sessions.get(action.pane_id or "")
+            if session is None:
+                await _report_closed(ctx, callback=callback)
+                return
+            await ctx.messenger.answer_callback(callback_id=callback.callback_id)
+            if not await post_screen(ctx, session=session):
+                await _drop_keyboard(ctx, message_id=callback.message_id)
+
+
+async def _press_keys(
+    ctx: BridgeContext, *, callback: IncomingCallback, pane_id: str | None, keys: list[str]
+) -> None:
+    # Клавиши под закрытым сообщением попали бы в чужой, более новый диалог панели.
+    record = ctx.state.prompts.get(callback.message_id)
+    if record is None or record.pane_id != pane_id:
+        await ctx.messenger.answer_callback(callback_id=callback.callback_id, text=CLOSED_QUESTION)
+        await _drop_keyboard(ctx, message_id=callback.message_id)
+        return
+    # Ответ на нажатие — после send_keys: только так узнаём, жива ли панель.
+    session = ctx.state.sessions.get(record.pane_id)
+    try:
+        if session is not None and not await _is_blocked(ctx, pane_id=session.pane_id):
+            # Диалог закрыли без хука: «1» подтвердило бы то, о чём мост не знает.
+            await ctx.messenger.answer_callback(
+                callback_id=callback.callback_id, text=CLOSED_QUESTION
+            )
+            # Запись нажатого сообщения — среди сообщений панели: его кнопки снимутся тоже.
+            await close_question(ctx, session=session)
+            return
+        pressed = session is not None and await ctx.terminal.send_keys(
+            pane_id=session.pane_id, keys=keys
+        )
+    except HerdrError:
+        await ctx.messenger.answer_callback(callback_id=callback.callback_id)
+        raise
+    if not pressed:
+        await _report_closed(ctx, callback=callback)
+        return
+    await ctx.messenger.answer_callback(callback_id=callback.callback_id)
+    # Вариант вопроса с одним выбором отвечает на него сразу. В остальных диалогах
+    # клавиши только двигают выбор, поэтому кнопки остаются.
+    if record.kind == "question" and session is not None:
+        await close_question(ctx, session=session)
+
+
+async def _report_closed(ctx: BridgeContext, *, callback: IncomingCallback) -> None:
+    await ctx.messenger.answer_callback(callback_id=callback.callback_id, text=CLOSED_SESSION)
+    await _drop_keyboard(ctx, message_id=callback.message_id)
+
+
+async def _drop_keyboard(ctx: BridgeContext, *, message_id: int) -> None:
+    ctx.state.prompts.pop(message_id, None)
+    await ctx.messenger.clear_keyboard(message_id=message_id)
+
+
+async def _launch(ctx: BridgeContext, *, project: Project) -> None:
+    cwd = project.cwd
+    try:
+        agents = {agent.pane_id: agent for agent in await ctx.terminal.list_agents()}
+        if (
+            newest_session(ctx.state.sessions.values(), cwd=cwd) is None
+            and adopt_live_agent(ctx, cwd=cwd, agents=agents) is None
+        ):
+            pane_id = await ctx.terminal.open_tab(
+                cwd=cwd, label=project.name, workspace_id=project.workspace_id
+            )
+            started = await ctx.terminal.start_claude(
+                pane_id=pane_id, continue_session=True
+            ) or await ctx.terminal.start_claude(pane_id=pane_id, continue_session=False)
+            if not started:
+                await ctx.send_to_project(cwd=cwd, rich=plain("Не удалось запустить Claude"))
+                await send_screen(ctx, cwd=cwd, pane_id=pane_id, message_id=None)
+                return
+            # SessionStart может прийти позже или раньше: он сам допишет session_id.
+            if pane_id not in ctx.state.sessions:
+                ctx.state.sessions[pane_id] = Session(
+                    pane_id=pane_id, session_id="", cwd=cwd, started_at=ctx.now()
+                )
+    except HerdrError as error:
+        await ctx.send_to_project(cwd=cwd, rich=plain(f"Не удалось запустить Claude: {error}"))
+        return
+    await deliver_pending(ctx, cwd=cwd)

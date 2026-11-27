@@ -1,0 +1,67 @@
+#!/usr/bin/python3 -I
+"""Отправляет файл из сессии Claude Code в тему Telegram через мост."""
+
+import json
+import os
+import socket
+import sys
+
+MAX_FILE_BYTES = 50 * 1024 * 1024
+CONNECT_TIMEOUT_SECONDS = 5
+REPLY_TIMEOUT_SECONDS = 120
+
+
+def fail(message: str) -> None:
+    print(message, file=sys.stderr)
+    sys.exit(1)
+
+
+def socket_path() -> str:
+    return os.environ.get("TG_BRIDGE_SOCKET") or f"/run/user/{os.getuid()}/tg-bridge/bridge.sock"
+
+
+def read_reply(client: socket.socket) -> bytes:
+    data = b""
+    while not data.endswith(b"\n"):
+        chunk = client.recv(65536)
+        if not chunk:
+            break
+        data += chunk
+    return data
+
+
+def main() -> None:
+    if len(sys.argv) not in (2, 3):
+        fail("Использование: tg-send <путь> [подпись]")
+    pane_id = os.environ.get("HERDR_PANE_ID")
+    if not pane_id:
+        fail("Команда работает только в панели Herdr")
+    path = os.path.abspath(sys.argv[1])
+    if not os.path.isfile(path):
+        fail(f"Файл не найден: {path}")
+    if os.path.getsize(path) > MAX_FILE_BYTES:
+        fail("Файл больше 50 МБ")
+    caption = sys.argv[2] if len(sys.argv) == 3 else None
+    payload = json.dumps(
+        {"type": "send_file", "pane_id": pane_id, "path": path, "caption": caption},
+        ensure_ascii=False,
+    )
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+        client.settimeout(CONNECT_TIMEOUT_SECONDS)
+        try:
+            client.connect(socket_path())
+        except OSError:
+            fail("Мост Telegram не запущен")
+        client.sendall(payload.encode() + b"\n")
+        client.settimeout(REPLY_TIMEOUT_SECONDS)
+        try:
+            reply = json.loads(read_reply(client))
+        except (OSError, ValueError):
+            fail("Мост не вернул ответ")
+    if reply.get("ok"):
+        print("Отправлено в Telegram")
+    else:
+        fail(str(reply.get("error") or "Мост вернул ошибку"))
+
+
+main()
