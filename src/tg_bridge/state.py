@@ -27,6 +27,8 @@ class Session(BaseModel):
     session_id: str
     cwd: Path
     started_at: datetime
+    # Имя сессии Rex; None — мост его ещё не узнал.
+    label: str | None = None
     led_by_telegram: bool = False
     pending_prompts: list[str] = Field(default_factory=list)
     open_turns: int = 0
@@ -41,7 +43,8 @@ class OpenPrompt(BaseModel):
     message_id: int
     thread_id: int
     pane_id: str
-    kind: Literal["question", "multi", "plan", "permission", "screen"]
+    # command — экран после слэш-команды из темы: его кнопки работают и без состояния blocked.
+    kind: Literal["question", "multi", "plan", "permission", "screen", "command"]
     option_count: int = 0
 
 

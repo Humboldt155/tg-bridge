@@ -10,8 +10,10 @@ from tg_bridge.routing import (
     consume_pending,
     nearest_project_cwd,
     newest_session,
+    session_header,
     should_forward,
     topic_name,
+    with_note,
 )
 from tg_bridge.state import Session
 
@@ -130,3 +132,32 @@ def test_newest_session_picks_latest_start() -> None:
 )
 def test_nearest_project_cwd(cwd: Path, projects: list[Path], expected: Path | None) -> None:
     assert nearest_project_cwd(cwd=cwd, projects=projects) == expected
+
+
+@pytest.mark.parametrize(
+    ("label", "expected"),
+    [
+        pytest.param("tg-search", "Сессия tg-search:", id="rex_session_label"),
+        pytest.param(None, "Сессия block:old:", id="label_not_known_yet"),
+    ],
+)
+def test_older_session_is_signed_with_rex_label(label: str | None, expected: str) -> None:
+    started = datetime(2026, 11, 29, 12, 0, tzinfo=UTC)
+    cwd = WORKSPACE / "acme"
+    older = Session(pane_id="block:old", session_id="s1", cwd=cwd, started_at=started, label=label)
+    newer = Session(
+        pane_id="block:new", session_id="s2", cwd=cwd, started_at=started + timedelta(minutes=1)
+    )
+
+    assert session_header([older, newer], session=older) == expected
+    assert session_header([older, newer], session=newer) is None
+
+
+def test_long_message_wrapped_by_claude_as_paste_is_still_from_telegram() -> None:
+    """Длинную вставку Claude Code отдаёт хуку в обёртке `<pasted_content>`: точного
+    совпадения с отправленным текстом нет, ход узнаётся по приписке."""
+    sent = with_note("длинное сообщение\n" + "строка\n" * 20).strip()
+    prompt = f'\n\n<pasted_content id="67d7">\n{sent}\n</pasted_content id="67d7">\n'
+
+    assert classify_prompt(prompt=prompt, pending=[sent]) == "telegram"
+    assert consume_pending(prompt=prompt, pending=[sent, "другое сообщение"]) == ["другое сообщение"]

@@ -28,9 +28,8 @@ from tg_bridge.config import Settings
 from tg_bridge.context import BridgeContext
 from tg_bridge.dispatcher import QueueDispatcher
 from tg_bridge.events import HookRequest, SendFileRequest
-from tg_bridge.herdr import HerdrError
 from tg_bridge.socket_server import serve
-from tg_bridge.ports import AgentInfo
+from tg_bridge.ports import AgentInfo, TerminalError
 from tg_bridge.state import Project, Session
 from tg_bridge.richtext import plain
 from tg_bridge.telegram_api import TelegramClient, TelegramError
@@ -355,7 +354,7 @@ async def test_watcher_loop_purges_expired_pending_and_saves(
     assert queued_ctx.store.load().pending_launch == {}
 
 
-async def test_watcher_keeps_sessions_when_herdr_fails(
+async def test_watcher_keeps_sessions_when_rex_fails(
     queued_ctx: BridgeContext,
     workspace: Path,
     terminal: FakeTerminal,
@@ -364,7 +363,7 @@ async def test_watcher_keeps_sessions_when_herdr_fails(
 ) -> None:
     cwd = add_project(queued_ctx, workspace, name="b", thread_id=THREAD_B)
     add_session(queued_ctx, pane_id="pb", cwd=cwd)
-    terminal.list_agents_error = HerdrError("herdr: таймаут 30 с")
+    terminal.list_agents_error = TerminalError("rex: таймаут 30 с")
     task = asyncio.create_task(watch_panes(queued_ctx))
     await wait_until(lambda: "list_agents" in terminal.calls)
     await queue_dispatcher.drain()

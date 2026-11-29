@@ -19,10 +19,10 @@ from tg_bridge.config import Settings, load_settings
 from tg_bridge.context import BridgeContext
 from tg_bridge.dispatcher import GENERAL_KEY, QueueDispatcher, project_key
 from tg_bridge.events import HookRequest, SendFileRequest, parse_hook_event
-from tg_bridge.herdr import HerdrClient, HerdrError
-from tg_bridge.inbound import handle_update, is_allowed, is_mode_command
+from tg_bridge.inbound import MENU_COMMANDS, handle_update, is_allowed, is_mode_command
 from tg_bridge.outbound import handle_hook_event, handle_send_file
-from tg_bridge.ports import AgentInfo, IncomingMessage
+from tg_bridge.ports import AgentInfo, IncomingMessage, TerminalError
+from tg_bridge.rex import RexClient
 from tg_bridge.socket_server import serve
 from tg_bridge.state import StateStore
 from tg_bridge.telegram_api import TelegramClient, TelegramError, parse_update
@@ -146,17 +146,17 @@ async def poll_updates(ctx: BridgeContext, client: TelegramClient) -> None:
 
 async def watch_once(ctx: BridgeContext, *, queued: set[str]) -> None:
     """`queued` — панели, чей тик ещё ждёт в очереди: второй за ним не ставим,
-    иначе в занятой очереди копились бы тики с устаревшим снимком Herdr."""
-    # Список берём до запроса к Herdr: сессия, которая появилась во время запроса,
+    иначе в занятой очереди копились бы тики с устаревшим снимком Rex."""
+    # Список берём до запроса к Rex: сессия, которая появилась во время запроса,
     # ещё не видна в его ответе, и её нельзя счесть закрытой.
     pane_ids = list(ctx.state.sessions)
     try:
         agents = {agent.pane_id: agent for agent in await ctx.terminal.list_agents()}
-    except HerdrError as error:
-        logger.warning("Herdr не ответил, проход наблюдателя пропущен: %s", error)
+    except TerminalError as error:
+        logger.warning("Rex не ответил, проход наблюдателя пропущен: %s", error)
         return
     except Exception as error:
-        # Ошибка разбора ответа Herdr содержит сам ответ: в журнал — только тип.
+        # Ошибка разбора ответа Rex содержит сам ответ: в журнал — только тип.
         logger.warning("Проход наблюдателя пропущен: %s", type(error).__name__)
         return
     for pane_id in pane_ids:
@@ -179,7 +179,7 @@ async def _tick(
 
 
 async def watch_panes(ctx: BridgeContext) -> None:
-    """Первый проход сразу при старте: так мост сверяет сохранённое состояние с Herdr."""
+    """Первый проход сразу при старте: так мост сверяет сохранённое состояние с Rex."""
     queued: set[str] = set()
     while True:
         try:
@@ -253,7 +253,7 @@ async def run(settings: Settings) -> None:
         state=store.load(),
         store=store,
         messenger=client,
-        terminal=HerdrClient(executable=settings.herdr_executable, launch_args=settings.launch_args),
+        terminal=RexClient(executable=settings.rex_executable, launch_args=settings.launch_args),
         now=lambda: datetime.now(UTC),
         dispatcher=dispatcher,
     )
@@ -265,6 +265,8 @@ async def run(settings: Settings) -> None:
     except BaseException:
         await http.aclose()
         raise
+    # Меню задаём при каждом запуске: так оно не расходится с командами, которые мост понимает.
+    await client.set_commands(commands=MENU_COMMANDS)
     loops = [
         asyncio.create_task(poll_updates(ctx, client), name="poll_updates"),
         asyncio.create_task(watch_panes(ctx), name="watch_panes"),

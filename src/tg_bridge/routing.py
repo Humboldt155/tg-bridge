@@ -66,5 +66,5 @@ def session_header(sessions: Iterable[Session], *, session: Session) -> str | No
     """Подпись для сессии, которая в проекте не самая новая: иначе в теме не понять, чья она."""
     newest = newest_session(sessions, cwd=session.cwd)
     if newest is not None and newest.started_at > session.started_at:
-        return f"Сессия {session.pane_id}:"
+        return f"Сессия {session.label or session.pane_id}:"
     return None

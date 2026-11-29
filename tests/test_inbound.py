@@ -7,7 +7,13 @@ from PIL import Image
 
 from tests.conftest import (
     COLOR_QUESTION,
+    SCREEN_IDLE,
+    SCREEN_MODEL_PICKER,
+    SCREEN_STATUS_PANEL,
+    SCREEN_SWITCH_MODEL,
+    SCREEN_WORKING,
     FakeMessenger,
+    FakePauses,
     FakeTerminal,
     WallClock,
     pending,
@@ -16,7 +22,7 @@ from tests.conftest import (
 from tg_bridge.config import Settings
 from tg_bridge.context import BridgeContext
 from tg_bridge.events import HookEvent
-from tg_bridge.herdr import HerdrError
+from tg_bridge.delivery import launch_keyboard
 from tg_bridge.inbound import handle_update, normalize_command
 from tg_bridge.outbound import handle_hook_event
 from tg_bridge.ports import (
@@ -25,6 +31,7 @@ from tg_bridge.ports import (
     IncomingCallback,
     IncomingMessage,
     PromptOutcome,
+    TerminalError,
     TopicRenamed,
 )
 from tg_bridge.prompts import encode_keys, encode_screen, keypad
@@ -35,7 +42,7 @@ from tg_bridge.state import OpenPrompt, Project, Session, StoredQuestion
 THREAD_ID = 7
 LAUNCH_BUTTON = [[Button(text="Запустить", data=f"l|{THREAD_ID}")]]
 ADOPTED_WARNING = (
-    "Сессия найдена в Herdr, но мосту о себе не сообщала. "
+    "Сессия найдена в Rex, но мосту о себе не сообщала. "
     "Если ответа не будет — перезапусти её"
 )
 
@@ -431,7 +438,7 @@ async def test_long_screen_is_split_into_messages(
     assert "".join(sent.rich.text for sent in messenger.texts).replace("\n", "") == "ж" * 8000
 
 
-async def test_pane_absent_from_herdr_is_still_prompted(
+async def test_pane_absent_from_rex_is_still_prompted(
     ctx: BridgeContext,
     settings: Settings,
     messenger: FakeMessenger,
@@ -544,13 +551,13 @@ async def test_session_start_does_not_deliver_pending_text(
     assert pending_texts(ctx.state) == {str(project_cwd): ["отложенный"]}
 
 
-async def test_session_start_survives_herdr_failure(
+async def test_session_start_survives_rex_failure(
     ctx: BridgeContext,
     terminal: FakeTerminal,
     project_cwd: Path,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    terminal.list_agents_error = HerdrError("herdr: сокет недоступен")
+    terminal.list_agents_error = TerminalError("rex: сокет недоступен")
 
     await handle_hook_event(
         ctx,
@@ -652,7 +659,7 @@ async def test_blocked_pane_reports_and_shows_screen(
     assert messenger.reactions == []
 
 
-async def test_herdr_failure_is_reported_in_topic(
+async def test_rex_failure_is_reported_in_topic(
     ctx: BridgeContext,
     settings: Settings,
     messenger: FakeMessenger,
@@ -661,12 +668,12 @@ async def test_herdr_failure_is_reported_in_topic(
 ) -> None:
     session = add_session(ctx, pane_id="p1", cwd=project_cwd)
     terminal.agents = [agent(pane_id="p1", cwd=project_cwd)]
-    terminal.prompt_error = HerdrError("herdr: сокет недоступен")
+    terminal.prompt_error = TerminalError("rex: сокет недоступен")
 
     await handle_update(ctx, message(settings, text="привет", message_id=55))
 
     [sent] = messenger.texts
-    assert sent.rich.text == "Не удалось передать сообщение: herdr: сокет недоступен"
+    assert sent.rich.text == "Не удалось передать сообщение: rex: сокет недоступен"
     assert (sent.thread_id, sent.reply_to) == (THREAD_ID, 55)
     assert session.pending_prompts == []
     assert messenger.reactions == []
@@ -858,7 +865,7 @@ async def test_pending_delivery_stops_at_first_failure(
         "первый", "второй", "третий", created_at=ctx.now()
     )
     terminal.agents = [agent(pane_id="live", cwd=project_cwd)]
-    terminal.prompt_results = [PromptOutcome.ACCEPTED, HerdrError("herdr: сокет недоступен")]
+    terminal.prompt_results = [PromptOutcome.ACCEPTED, TerminalError("rex: сокет недоступен")]
 
     await handle_update(ctx, launch_press(settings))
 
@@ -866,7 +873,7 @@ async def test_pending_delivery_stops_at_first_failure(
     assert pending_texts(ctx.state) == {str(project_cwd): ["второй", "третий"]}
     assert ctx.state.sessions["live"].pending_prompts == ["первый"]
     [sent] = messenger.texts
-    assert sent.rich.text == "Не удалось передать сообщение: herdr: сокет недоступен"
+    assert sent.rich.text == "Не удалось передать сообщение: rex: сокет недоступен"
     assert sent.keyboard == RETRY_BUTTON
 
 
@@ -898,7 +905,7 @@ async def test_retry_button_delivers_remaining_texts(
         pytest.param("launch_callback", THREAD_ID, None, id="launch_callback"),
     ],
 )
-async def test_herdr_error_is_reported_in_topic(
+async def test_rex_error_is_reported_in_topic(
     ctx: BridgeContext,
     settings: Settings,
     messenger: FakeMessenger,
@@ -908,7 +915,7 @@ async def test_herdr_error_is_reported_in_topic(
     expected_thread: int | None,
     expected_reply_to: int | None,
 ) -> None:
-    error = HerdrError("herdr: сокет недоступен")
+    error = TerminalError("rex: сокет недоступен")
     add_session(ctx, pane_id="p1", cwd=project_cwd)
     terminal.agents = [agent(pane_id="p1", cwd=project_cwd)]
     update: IncomingMessage | IncomingCallback
@@ -932,7 +939,7 @@ async def test_herdr_error_is_reported_in_topic(
     await handle_update(ctx, update)
 
     last = messenger.texts[-1]
-    assert last.rich.text == "Ошибка Herdr: herdr: сокет недоступен"
+    assert last.rich.text == "Ошибка Rex: rex: сокет недоступен"
     assert (last.thread_id, last.reply_to) == (expected_thread, expected_reply_to)
     if update_kind == "launch_callback":
         assert messenger.callback_answers == [("cb1", None)]
@@ -1134,7 +1141,7 @@ async def test_option_button_presses_digit_in_asking_pane(
     await handle_update(ctx, press(settings, data=green.data, message_id=question.message_id))
 
     assert terminal.keys == [("old", ["2"])]
-    assert messenger.callback_answers == [("cb1", None)]
+    assert messenger.callback_answers == [("cb1", "Выбрано: 2")]
     # Кнопка одноразовая: вопрос закрыт, второе нажатие не попадёт в следующий диалог.
     assert messenger.cleared_keyboards == [question.message_id]
     assert ctx.state.sessions["old"].open_question is None
@@ -1168,6 +1175,7 @@ async def test_keypad_press_keeps_other_dialogs_open(
     )
 
     assert terminal.keys == [("p1", ["down"])]
+    assert messenger.callback_answers == [("cb1", "Нажато: ↓")]
     assert 70 in ctx.state.prompts
     assert session.open_question == question
     assert messenger.cleared_keyboards == []
@@ -1275,7 +1283,7 @@ async def test_button_of_closed_session_is_reported(
 ) -> None:
     if pane_known:
         add_session(ctx, pane_id="p1", cwd=project_cwd)
-    # Herdr ещё помнит панель в диалоге, а send_keys уже не находит её.
+    # Rex ещё помнит панель в диалоге, а send_keys уже не находит её.
     terminal.agents = [agent(pane_id="p1", cwd=project_cwd, status="blocked")]
     terminal.pane_exists = pane_exists
     ctx.state.prompts[60] = OpenPrompt(
@@ -1290,7 +1298,7 @@ async def test_button_of_closed_session_is_reported(
     assert messenger.texts == []
 
 
-async def test_key_button_answers_once_on_herdr_error(
+async def test_key_button_answers_once_on_rex_error(
     ctx: BridgeContext,
     settings: Settings,
     messenger: FakeMessenger,
@@ -1302,12 +1310,12 @@ async def test_key_button_answers_once_on_herdr_error(
         message_id=60, thread_id=THREAD_ID, pane_id="p1", kind="question", option_count=3
     )
     terminal.agents = [agent(pane_id="p1", cwd=project_cwd, status="blocked")]
-    terminal.send_keys_error = HerdrError("herdr: сокет недоступен")
+    terminal.send_keys_error = TerminalError("rex: сокет недоступен")
 
     await handle_update(ctx, press(settings, data=encode_keys(pane_id="p1", keys=["1"])))
 
     assert messenger.callback_answers == [("cb1", None)]
-    assert sent_texts(messenger) == ["Ошибка Herdr: herdr: сокет недоступен"]
+    assert sent_texts(messenger) == ["Ошибка Rex: rex: сокет недоступен"]
 
 
 async def test_away_posts_pending_question_silently(
@@ -1914,3 +1922,444 @@ async def test_back_resets_telegram_lead_of_all_sessions(
 
     assert ctx.state.away is False
     assert session.led_by_telegram is False
+
+
+MODEL_DIALOG = "Switch model?\n❯ 1. Yes, switch to Sonnet\n  2. No, go back"
+
+
+async def test_slash_command_is_followed_by_screen_with_keypad(
+    ctx: BridgeContext,
+    settings: Settings,
+    messenger: FakeMessenger,
+    terminal: FakeTerminal,
+    pauses: FakePauses,
+    project_cwd: Path,
+) -> None:
+    add_session(ctx, pane_id="p1", cwd=project_cwd)
+    # Панель слэш-команды терминал ожиданием ответа не считает: состояние остаётся done.
+    terminal.agents = [agent(pane_id="p1", cwd=project_cwd, status="done")]
+    terminal.screen = MODEL_DIALOG
+
+    await handle_update(ctx, message(settings, text="/model sonnet"))
+
+    assert terminal.prompts == [("p1", "/model sonnet")]
+    assert pauses.seconds == [2.0]
+    assert "prompt" in pauses.terminal_calls_before[0]
+    assert "read_screen" not in pauses.terminal_calls_before[0]
+    [sent] = messenger.texts
+    assert sent.rich.text == MODEL_DIALOG
+    assert sent.keyboard == keypad(pane_id="p1")
+    assert ctx.state.prompts[sent.message_id].kind == "command"
+
+
+@pytest.mark.parametrize(
+    ("outcome", "session_known", "screen"),
+    [
+        pytest.param(PromptOutcome.MISSING, True, MODEL_DIALOG, id="pane_gone"),
+        pytest.param(PromptOutcome.ACCEPTED, False, MODEL_DIALOG, id="no_session"),
+        pytest.param(PromptOutcome.ACCEPTED, True, "  \n", id="empty_screen"),
+    ],
+)
+async def test_slash_command_without_screen_to_show_posts_no_keypad(
+    ctx: BridgeContext,
+    settings: Settings,
+    terminal: FakeTerminal,
+    project_cwd: Path,
+    outcome: PromptOutcome,
+    session_known: bool,
+    screen: str,
+) -> None:
+    if session_known:
+        add_session(ctx, pane_id="p1", cwd=project_cwd)
+    terminal.prompt_outcome = outcome
+    terminal.screen = screen
+
+    await handle_update(ctx, message(settings, text="/model sonnet"))
+
+    assert ctx.state.prompts == {}
+
+
+async def test_plain_text_is_not_followed_by_screen(
+    ctx: BridgeContext,
+    settings: Settings,
+    messenger: FakeMessenger,
+    terminal: FakeTerminal,
+    pauses: FakePauses,
+    project_cwd: Path,
+) -> None:
+    add_session(ctx, pane_id="p1", cwd=project_cwd)
+    terminal.agents = [agent(pane_id="p1", cwd=project_cwd)]
+    terminal.screen = MODEL_DIALOG
+
+    await handle_update(ctx, message(settings, text="привет"))
+
+    assert pauses.seconds == []
+    assert messenger.texts == []
+
+
+async def test_next_slash_command_replaces_previous_command_keypad(
+    ctx: BridgeContext,
+    settings: Settings,
+    messenger: FakeMessenger,
+    terminal: FakeTerminal,
+    project_cwd: Path,
+) -> None:
+    add_session(ctx, pane_id="p1", cwd=project_cwd)
+    terminal.agents = [agent(pane_id="p1", cwd=project_cwd, status="done")]
+    terminal.screen = MODEL_DIALOG
+    await handle_update(ctx, message(settings, text="/model sonnet"))
+    [first] = messenger.texts
+
+    await handle_update(ctx, message(settings, text="/usage", message_id=51))
+
+    assert messenger.cleared_keyboards == [first.message_id]
+    assert [prompt.kind for prompt in ctx.state.prompts.values()] == ["command"]
+    assert first.message_id not in ctx.state.prompts
+
+
+@pytest.mark.parametrize(
+    ("kind", "expected_keys", "expected_answer"),
+    [
+        pytest.param(
+            "command", [("p1", ["enter"])], "Нажато: Enter", id="command_screen_needs_no_blocked_state"
+        ),
+        pytest.param("screen", [], "Вопрос уже закрыт", id="dialog_screen_needs_blocked_state"),
+    ],
+)
+async def test_keypad_press_while_pane_is_not_blocked(
+    ctx: BridgeContext,
+    settings: Settings,
+    messenger: FakeMessenger,
+    terminal: FakeTerminal,
+    project_cwd: Path,
+    kind: str,
+    expected_keys: list[tuple[str, list[str]]],
+    expected_answer: str | None,
+) -> None:
+    add_session(ctx, pane_id="p1", cwd=project_cwd)
+    terminal.agents = [agent(pane_id="p1", cwd=project_cwd, status="done")]
+    ctx.state.prompts[60] = OpenPrompt(message_id=60, thread_id=THREAD_ID, pane_id="p1", kind=kind)
+
+    await handle_update(ctx, press(settings, data=encode_keys(pane_id="p1", keys=["enter"])))
+
+    assert terminal.keys == expected_keys
+    assert messenger.callback_answers == [("cb1", expected_answer)]
+    assert (60 in ctx.state.prompts) is (kind == "command")
+
+
+@pytest.mark.parametrize(
+    ("kind", "expected_kind", "expected_cleared"),
+    [
+        pytest.param("command", "command", [60], id="under_command_screen"),
+        pytest.param("screen", "screen", [], id="under_dialog_screen"),
+    ],
+)
+async def test_screen_button_keeps_kind_of_pressed_message(
+    ctx: BridgeContext,
+    settings: Settings,
+    messenger: FakeMessenger,
+    terminal: FakeTerminal,
+    project_cwd: Path,
+    kind: str,
+    expected_kind: str,
+    expected_cleared: list[int],
+) -> None:
+    add_session(ctx, pane_id="p1", cwd=project_cwd)
+    terminal.screen = MODEL_DIALOG
+    ctx.state.prompts[60] = OpenPrompt(message_id=60, thread_id=THREAD_ID, pane_id="p1", kind=kind)
+
+    await handle_update(ctx, press(settings, data=encode_screen(pane_id="p1")))
+
+    [sent] = messenger.texts
+    assert ctx.state.prompts[sent.message_id].kind == expected_kind
+    assert messenger.cleared_keyboards == expected_cleared
+
+
+@pytest.mark.parametrize(
+    ("screen", "posted"),
+    [
+        pytest.param(SCREEN_SWITCH_MODEL, True, id="dialog_opened"),
+        pytest.param(SCREEN_STATUS_PANEL, True, id="panel_opened"),
+        pytest.param(SCREEN_IDLE, False, id="command_applied_at_once"),
+        pytest.param(SCREEN_WORKING, False, id="command_started_a_turn"),
+    ],
+)
+async def test_slash_command_screen_is_posted_only_for_dialog(
+    ctx: BridgeContext,
+    settings: Settings,
+    messenger: FakeMessenger,
+    terminal: FakeTerminal,
+    project_cwd: Path,
+    screen: str,
+    posted: bool,
+) -> None:
+    add_session(ctx, pane_id="p1", cwd=project_cwd)
+    terminal.agents = [agent(pane_id="p1", cwd=project_cwd, status="done")]
+    terminal.screen = screen
+
+    await handle_update(ctx, message(settings, text="/model opus"))
+
+    assert [sent.rich.text for sent in messenger.texts] == ([screen] if posted else [])
+    assert [prompt.kind for prompt in ctx.state.prompts.values()] == (["command"] if posted else [])
+    assert messenger.reactions == [(50, "👀")]
+
+
+async def test_command_without_dialog_removes_keypad_of_previous_command(
+    ctx: BridgeContext,
+    settings: Settings,
+    messenger: FakeMessenger,
+    terminal: FakeTerminal,
+    project_cwd: Path,
+) -> None:
+    add_session(ctx, pane_id="p1", cwd=project_cwd)
+    terminal.agents = [agent(pane_id="p1", cwd=project_cwd, status="done")]
+    ctx.state.prompts[60] = OpenPrompt(
+        message_id=60, thread_id=THREAD_ID, pane_id="p1", kind="command"
+    )
+    terminal.screen = SCREEN_IDLE
+
+    await handle_update(ctx, message(settings, text="/model opus"))
+
+    assert messenger.cleared_keyboards == [60]
+    assert ctx.state.prompts == {}
+    assert messenger.texts == []
+
+
+async def test_screen_button_under_command_screen_shows_screen_without_dialog(
+    ctx: BridgeContext,
+    settings: Settings,
+    messenger: FakeMessenger,
+    terminal: FakeTerminal,
+    project_cwd: Path,
+) -> None:
+    add_session(ctx, pane_id="p1", cwd=project_cwd)
+    ctx.state.prompts[60] = OpenPrompt(
+        message_id=60, thread_id=THREAD_ID, pane_id="p1", kind="command"
+    )
+    terminal.screen = SCREEN_IDLE
+
+    await handle_update(ctx, press(settings, data=encode_screen(pane_id="p1")))
+
+    assert [sent.rich.text for sent in messenger.texts] == [SCREEN_IDLE]
+
+
+@pytest.mark.parametrize(
+    ("kind", "status", "screen_after", "dialog_open"),
+    [
+        pytest.param("command", "done", SCREEN_MODEL_PICKER, True, id="command_dialog_still_open"),
+        pytest.param("command", "done", SCREEN_IDLE, False, id="command_dialog_closed"),
+        pytest.param("screen", "blocked", SCREEN_SWITCH_MODEL, True, id="blocked_dialog_still_open"),
+        pytest.param("screen", "blocked", SCREEN_WORKING, False, id="blocked_dialog_answered"),
+    ],
+)
+async def test_keypad_press_refreshes_screen_message(
+    ctx: BridgeContext,
+    settings: Settings,
+    messenger: FakeMessenger,
+    terminal: FakeTerminal,
+    pauses: FakePauses,
+    project_cwd: Path,
+    kind: str,
+    status: AgentStatus,
+    screen_after: str,
+    dialog_open: bool,
+) -> None:
+    add_session(ctx, pane_id="p1", cwd=project_cwd)
+    terminal.agents = [agent(pane_id="p1", cwd=project_cwd, status=status)]
+    ctx.state.prompts[60] = OpenPrompt(message_id=60, thread_id=THREAD_ID, pane_id="p1", kind=kind)
+    terminal.screen = screen_after
+
+    await handle_update(ctx, press(settings, data=encode_keys(pane_id="p1", keys=["4"])))
+
+    assert messenger.callback_answers == [("cb1", "Нажато: 4")]
+    assert pauses.seconds == [1.0]
+    assert "send_keys" in pauses.terminal_calls_before[0]
+    assert "read_screen" not in pauses.terminal_calls_before[0]
+    [edit] = messenger.edits
+    assert (edit.message_id, edit.rich.text) == (60, screen_after)
+    assert edit.keyboard == (keypad(pane_id="p1") if dialog_open else None)
+    assert (60 in ctx.state.prompts) is dialog_open
+    assert messenger.texts == []
+
+
+@pytest.mark.parametrize(
+    "kind",
+    [
+        pytest.param("multi", id="multi"),
+        pytest.param("plan", id="plan"),
+        pytest.param("permission", id="permission"),
+    ],
+)
+async def test_keypad_press_under_question_text_does_not_replace_it_with_screen(
+    ctx: BridgeContext,
+    settings: Settings,
+    messenger: FakeMessenger,
+    terminal: FakeTerminal,
+    pauses: FakePauses,
+    project_cwd: Path,
+    kind: str,
+) -> None:
+    add_session(ctx, pane_id="p1", cwd=project_cwd)
+    terminal.agents = [agent(pane_id="p1", cwd=project_cwd, status="blocked")]
+    ctx.state.prompts[60] = OpenPrompt(message_id=60, thread_id=THREAD_ID, pane_id="p1", kind=kind)
+    terminal.screen = SCREEN_SWITCH_MODEL
+
+    await handle_update(ctx, press(settings, data=encode_keys(pane_id="p1", keys=["escape"])))
+
+    assert messenger.callback_answers == [("cb1", "Нажато: Esc")]
+    assert messenger.edits == []
+    assert pauses.seconds == []
+
+
+async def test_refreshed_screen_of_older_session_keeps_its_signature(
+    ctx: BridgeContext,
+    settings: Settings,
+    messenger: FakeMessenger,
+    terminal: FakeTerminal,
+    wall_clock: WallClock,
+    project_cwd: Path,
+) -> None:
+    add_session(ctx, pane_id="old", cwd=project_cwd, label="acme")
+    wall_clock.advance(seconds=60)
+    add_session(ctx, pane_id="new", cwd=project_cwd)
+    ctx.state.prompts[60] = OpenPrompt(
+        message_id=60, thread_id=THREAD_ID, pane_id="old", kind="command"
+    )
+    terminal.screen = SCREEN_IDLE
+
+    await handle_update(ctx, press(settings, data=encode_keys(pane_id="old", keys=["enter"])))
+
+    [edit] = messenger.edits
+    assert edit.rich.text == "Сессия acme:\n" + SCREEN_IDLE
+
+
+@pytest.mark.parametrize(
+    ("start_results", "expected_started"),
+    [
+        pytest.param([True], [("p1", True)], id="conversation_continues"),
+        pytest.param([False, True], [("p1", True), ("p1", False)], id="nothing_to_continue"),
+    ],
+)
+async def test_restart_exits_claude_and_starts_it_again_in_same_pane(
+    ctx: BridgeContext,
+    settings: Settings,
+    messenger: FakeMessenger,
+    terminal: FakeTerminal,
+    pauses: FakePauses,
+    project_cwd: Path,
+    start_results: list[bool],
+    expected_started: list[tuple[str, bool]],
+) -> None:
+    add_session(ctx, pane_id="p1", cwd=project_cwd)
+    terminal.agents = [agent(pane_id="p1", cwd=project_cwd, status="done")]
+    terminal.shell_results = [False, False, True]
+    terminal.start_results = list(start_results)
+
+    await handle_update(ctx, message(settings, text="/restart@my_bot"))
+
+    assert terminal.prompts == [("p1", "/exit")]
+    assert pauses.seconds == [1.0, 1.0]
+    assert terminal.started == expected_started
+    assert terminal.opened_tabs == []
+    assert messenger.reactions == [(50, "👀")]
+    assert sent_texts(messenger) == ["Claude перезапущен"]
+
+
+@pytest.mark.parametrize(
+    ("status", "expected_reply"),
+    [
+        pytest.param("working", "Claude занят. Дождись конца хода или прерви его: /esc", id="mid_turn"),
+        pytest.param("blocked", "Панель ждёт ответа", id="dialog_open"),
+    ],
+)
+async def test_restart_does_not_type_exit_into_busy_claude(
+    ctx: BridgeContext,
+    settings: Settings,
+    messenger: FakeMessenger,
+    terminal: FakeTerminal,
+    project_cwd: Path,
+    status: AgentStatus,
+    expected_reply: str,
+) -> None:
+    add_session(ctx, pane_id="p1", cwd=project_cwd)
+    terminal.agents = [agent(pane_id="p1", cwd=project_cwd, status=status)]
+
+    await handle_update(ctx, message(settings, text="/restart"))
+
+    assert terminal.prompts == []
+    assert terminal.started == []
+    assert sent_texts(messenger) == [expected_reply]
+
+
+@pytest.mark.parametrize(
+    ("session_known", "agent_alive", "shell_results"),
+    [
+        pytest.param(False, True, [], id="bridge_knows_no_session"),
+        pytest.param(True, False, [], id="claude_already_exited"),
+        pytest.param(True, True, [False, None], id="pane_closed_together_with_claude"),
+    ],
+)
+async def test_restart_without_session_offers_launch(
+    ctx: BridgeContext,
+    settings: Settings,
+    messenger: FakeMessenger,
+    terminal: FakeTerminal,
+    project_cwd: Path,
+    session_known: bool,
+    agent_alive: bool,
+    shell_results: list[bool | None],
+) -> None:
+    if session_known:
+        add_session(ctx, pane_id="p1", cwd=project_cwd)
+    if agent_alive:
+        terminal.agents = [agent(pane_id="p1", cwd=project_cwd, status="done")]
+    terminal.shell_results = list(shell_results)
+
+    await handle_update(ctx, message(settings, text="/restart"))
+
+    [sent] = messenger.texts
+    assert sent.rich.text == "Сессии нет"
+    assert sent.keyboard == launch_keyboard(thread_id=THREAD_ID)
+    assert terminal.started == []
+
+
+async def test_restart_reports_claude_that_does_not_exit(
+    ctx: BridgeContext,
+    settings: Settings,
+    messenger: FakeMessenger,
+    terminal: FakeTerminal,
+    pauses: FakePauses,
+    project_cwd: Path,
+) -> None:
+    add_session(ctx, pane_id="p1", cwd=project_cwd)
+    terminal.agents = [agent(pane_id="p1", cwd=project_cwd, status="done")]
+    terminal.shell_results = [False] * 30
+    background_tasks_question = "Background tasks are running. Exit anyway?\n❯ 1. Yes\n  2. No"
+    terminal.screen = background_tasks_question
+
+    await handle_update(ctx, message(settings, text="/restart"))
+
+    assert pauses.seconds == [1.0] * 30
+    assert terminal.started == []
+    notice, screen = messenger.texts
+    assert notice.rich.text == "Claude не вышел за 30 секунд"
+    assert (screen.rich.text, screen.keyboard) == (background_tasks_question, keypad(pane_id="p1"))
+    assert ctx.state.prompts[screen.message_id].kind == "command"
+
+
+async def test_restart_reports_failed_start(
+    ctx: BridgeContext,
+    settings: Settings,
+    messenger: FakeMessenger,
+    terminal: FakeTerminal,
+    project_cwd: Path,
+) -> None:
+    add_session(ctx, pane_id="p1", cwd=project_cwd)
+    terminal.agents = [agent(pane_id="p1", cwd=project_cwd, status="idle")]
+    terminal.start_results = [False, False]
+    terminal.screen = "bash: claude: command not found"
+
+    await handle_update(ctx, message(settings, text="/restart"))
+
+    assert terminal.started == [("p1", True), ("p1", False)]
+    assert sent_texts(messenger) == ["Не удалось запустить Claude", "bash: claude: command not found"]

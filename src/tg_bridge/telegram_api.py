@@ -4,7 +4,7 @@ import asyncio
 import logging
 import time
 from collections import deque
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -165,6 +165,44 @@ class TelegramClient:
                 "chat_id": self._chat_id,
                 "message_id": message_id,
                 "reply_markup": {"inline_keyboard": []},
+            },
+        )
+
+    async def edit_text(
+        self, *, message_id: int, rich: RichText, keyboard: Keyboard | None
+    ) -> None:
+        payload: dict[str, Any] = {
+            "chat_id": self._chat_id,
+            "message_id": message_id,
+            "text": rich.text,
+            "reply_markup": {
+                "inline_keyboard": [
+                    [_button_payload(button) for button in row] for row in keyboard or []
+                ]
+            },
+        }
+        if rich.entities:
+            payload["entities"] = [
+                entity.model_dump(exclude_none=True) for entity in rich.entities
+            ]
+        try:
+            await self._call("editMessageText", payload)
+        except TelegramError as error:
+            # Тот же текст и те же кнопки Telegram править отказывается: это не сбой.
+            if "message is not modified" not in (error.description or ""):
+                logger.warning("Telegram editMessageText не выполнен: %s", error)
+
+    async def set_commands(self, *, commands: Sequence[tuple[str, str]]) -> None:
+        """Меню бота в группе моста: пары «команда без слэша — описание»."""
+        await self._call_quietly(
+            "setMyCommands",
+            {
+                "commands": [
+                    {"command": command, "description": description}
+                    for command, description in commands
+                ],
+                # Область одной группы: меню других чатов бота не трогаем.
+                "scope": {"type": "chat", "chat_id": self._chat_id},
             },
         )
 

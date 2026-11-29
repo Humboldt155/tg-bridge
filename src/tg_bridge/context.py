@@ -1,5 +1,5 @@
 import asyncio
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from datetime import datetime
 from pathlib import Path
 
@@ -24,6 +24,7 @@ class BridgeContext:
         terminal: Terminal,
         now: Callable[[], datetime],
         dispatcher: Dispatcher,
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
         self.settings = settings
         self.state = state
@@ -32,6 +33,7 @@ class BridgeContext:
         self.terminal = terminal
         self.now = now
         self.dispatcher = dispatcher
+        self.sleep = sleep
         # Общий для всех проектов: transcribe.sh не выдерживает параллельного запуска.
         self.transcribe_lock = asyncio.Lock()
 

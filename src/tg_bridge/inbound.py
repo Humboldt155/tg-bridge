@@ -12,21 +12,31 @@ from tg_bridge.delivery import (
     deliver_pending,
     deliver_prompt,
     deliver_text,
+    launch_keyboard,
     mark_led_by_telegram,
+    post_command_screen,
     post_screen,
     reply_in_topic,
     send_screen,
 )
-from tg_bridge.herdr import HerdrError
 from tg_bridge.outbound import send_answer
-from tg_bridge.ports import IncomingCallback, IncomingMessage, TopicRenamed
+from tg_bridge.ports import (
+    IncomingCallback,
+    IncomingMessage,
+    PromptOutcome,
+    TerminalError,
+    TopicRenamed,
+)
 from tg_bridge.prompts import (
+    KEY_LABELS,
+    SCREEN_KINDS,
     build_stored,
     close_question,
     custom_option_count,
     decode_callback,
     has_open_question_message,
     post_prompt,
+    refresh_screen,
 )
 from tg_bridge.richtext import RichText, pack_messages, plain
 from tg_bridge.routing import newest_session, topic_name, with_note
@@ -40,9 +50,30 @@ CLOSED_SESSION = "Сессия закрыта"
 CLOSED_QUESTION = "Вопрос уже закрыт"
 # После простоя Telegram отдаёт накопленные за сутки сообщения: печатать их в сессию поздно.
 STALE_MESSAGE_AGE = timedelta(minutes=5)
+# За это время Claude Code выполняет слэш-команду и рисует её диалог или панель.
+COMMAND_SCREEN_DELAY_SECONDS = 2.0
+# За это время Claude Code перерисовывает диалог после нажатия клавиши.
+KEY_SCREEN_DELAY_SECONDS = 1.0
 STALE_MESSAGE_REPLY = "Мост не работал, когда пришло это сообщение. Повтори его"
 UNSUPPORTED_ATTACHMENT = "Этот тип вложения мост не передаёт"
 MODE_COMMANDS = ("/away", "/back")
+# Меню бота в группе: то, что Telegram показывает по кнопке «/» у поля ввода.
+MENU_COMMANDS: tuple[tuple[str, str], ...] = (
+    ("clear", "Новая беседа в сессии"),
+    ("restart", "Перезапустить Claude, беседа продолжится"),
+    ("screen", "Показать экран сессии"),
+    ("model", "Выбрать модель"),
+    ("usage", "Расход лимитов"),
+    ("compact", "Сжать беседу"),
+    ("status", "Список сессий — в главной теме"),
+    ("away", "Режим «ушёл»: ответы всех сессий в Telegram"),
+    ("back", "Режим «за Mac»: темы молчат"),
+)
+# Столько мост ждёт, пока Claude выйдет по /exit, и с таким шагом проверяет панель.
+RESTART_EXIT_TIMEOUT_SECONDS = 30
+RESTART_POLL_SECONDS = 1.0
+CLAUDE_BUSY = "Claude занят. Дождись конца хода или прерви его: /esc"
+PANE_WAITS_FOR_ANSWER = "Панель ждёт ответа"
 AWAY_MODE_LINE = "Режим: ушёл"
 
 _STATUS_NAMES = {
@@ -124,11 +155,11 @@ async def handle_update(
                     await _on_project_topic(ctx, message=update, text=text)
             case IncomingMessage():
                 pass
-    except HerdrError as error:
+    except TerminalError as error:
         # Без этого пользователь не узнал бы, что команда не сработала.
         await ctx.messenger.send_text(
             thread_id=update.thread_id,
-            rich=plain(f"Ошибка Herdr: {error}"),
+            rich=plain(f"Ошибка Rex: {error}"),
             reply_to=update.message_id if isinstance(update, IncomingMessage) else None,
         )
     finally:
@@ -235,7 +266,7 @@ def _project_by_thread(ctx: BridgeContext, *, thread_id: int) -> Project | None:
 
 
 def _on_topic_renamed(ctx: BridgeContext, *, renamed: TopicRenamed) -> None:
-    # Имя нужно, чтобы пересоздать удалённую тему, подписать вкладку Herdr и файл ответа.
+    # Имя нужно, чтобы пересоздать удалённую тему, подписать сессию Rex и файл ответа.
     project = _project_by_thread(ctx, thread_id=renamed.thread_id)
     if project is not None:
         project.name = renamed.name
@@ -264,6 +295,8 @@ async def _on_project_topic(ctx: BridgeContext, *, message: IncomingMessage, tex
             await _pane_command(ctx, project=project, message_id=message.message_id, keys=None)
         case "/esc":
             await _pane_command(ctx, project=project, message_id=message.message_id, keys=["escape"])
+        case "/restart":
+            await _restart(ctx, project=project, message_id=message.message_id)
         case "/keys":
             keys = [key.lower() for key in args]
             if keys:
@@ -273,9 +306,13 @@ async def _on_project_topic(ctx: BridgeContext, *, message: IncomingMessage, tex
                     ctx, cwd=cwd, rich=plain(KEYS_FORMAT), message_id=message.message_id
                 )
         case _:
-            await deliver_prompt(
+            session = await deliver_prompt(
                 ctx, cwd=cwd, text=text, message_id=message.message_id, keep_if_missing=False
             )
+            if session is not None:
+                # Пауза нужна, чтобы Claude Code успел выполнить команду и нарисовать диалог.
+                await ctx.sleep(COMMAND_SCREEN_DELAY_SECONDS)
+                await post_command_screen(ctx, session=session, only_dialog=True)
 
 
 async def _deliver_plain_text(
@@ -396,7 +433,7 @@ async def _attachment_text(ctx: BridgeContext, *, message: IncomingMessage, cwd:
 
 
 async def _is_blocked(ctx: BridgeContext, *, pane_id: str) -> bool:
-    """Диалог ещё на экране, только если Herdr видит панель в ожидании ответа."""
+    """Диалог ещё на экране, только если Rex видит панель в ожидании ответа."""
     agents = await ctx.terminal.list_agents()
     return any(agent.pane_id == pane_id and agent.status == "blocked" for agent in agents)
 
@@ -449,6 +486,84 @@ async def _pane_command(
         await reply_in_topic(ctx, cwd=project.cwd, rich=plain("Сессии нет"), message_id=message_id)
 
 
+async def _restart(ctx: BridgeContext, *, project: Project, message_id: int) -> None:
+    """Выходит из Claude и запускает его в той же панели с `--continue`: беседа та же,
+    а настройки, хуки, серверы MCP и CLAUDE.md читаются заново."""
+    cwd = project.cwd
+    session = newest_session(ctx.state.sessions.values(), cwd=cwd)
+    agents = {agent.pane_id: agent for agent in await ctx.terminal.list_agents()}
+    agent = agents.get(session.pane_id) if session is not None else None
+    if session is None or agent is None:
+        await _reply_no_session(ctx, project=project, message_id=message_id)
+        return
+    pane_id = session.pane_id
+    # /exit посреди хода встал бы в очередь Claude, и ждать пришлось бы неизвестно сколько.
+    if agent.status == "working":
+        await reply_in_topic(ctx, cwd=cwd, rich=plain(CLAUDE_BUSY), message_id=message_id)
+        return
+    outcome = (
+        PromptOutcome.BLOCKED
+        if agent.status == "blocked"
+        else await ctx.terminal.prompt(pane_id=pane_id, text="/exit")
+    )
+    match outcome:
+        case PromptOutcome.MISSING:
+            await _reply_no_session(ctx, project=project, message_id=message_id)
+            return
+        case PromptOutcome.BLOCKED:
+            await reply_in_topic(
+                ctx, cwd=cwd, rich=plain(PANE_WAITS_FOR_ANSWER), message_id=message_id
+            )
+            await post_screen(ctx, session=session)
+            return
+    await ctx.messenger.set_reaction(message_id=message_id, emoji="👀")
+
+    exited = await _wait_for_shell(ctx, pane_id=pane_id)
+    if exited is None:
+        await _reply_no_session(ctx, project=project, message_id=message_id)
+        return
+    if not exited:
+        await reply_in_topic(
+            ctx,
+            cwd=cwd,
+            rich=plain(f"Claude не вышел за {RESTART_EXIT_TIMEOUT_SECONDS} секунд"),
+            message_id=message_id,
+        )
+        # На экране может быть вопрос /exit о фоновых задачах: кнопки дают на него ответить.
+        await post_command_screen(ctx, session=session, only_dialog=False)
+        return
+    started = await ctx.terminal.start_claude(
+        pane_id=pane_id, continue_session=True
+    ) or await ctx.terminal.start_claude(pane_id=pane_id, continue_session=False)
+    if not started:
+        await reply_in_topic(
+            ctx, cwd=cwd, rich=plain("Не удалось запустить Claude"), message_id=message_id
+        )
+        await send_screen(ctx, cwd=cwd, pane_id=pane_id, message_id=None)
+        return
+    await reply_in_topic(ctx, cwd=cwd, rich=plain("Claude перезапущен"), message_id=message_id)
+
+
+async def _wait_for_shell(ctx: BridgeContext, *, pane_id: str) -> bool | None:
+    """True — Claude вышел в оболочку, False — не вышел за отведённое время, None — панели нет."""
+    for _ in range(int(RESTART_EXIT_TIMEOUT_SECONDS / RESTART_POLL_SECONDS)):
+        in_shell = await ctx.terminal.shell_in_foreground(pane_id=pane_id)
+        if in_shell is None or in_shell:
+            return in_shell
+        await ctx.sleep(RESTART_POLL_SECONDS)
+    return False
+
+
+async def _reply_no_session(ctx: BridgeContext, *, project: Project, message_id: int) -> None:
+    await reply_in_topic(
+        ctx,
+        cwd=project.cwd,
+        rich=plain("Сессии нет"),
+        message_id=message_id,
+        keyboard=launch_keyboard(thread_id=project.thread_id),
+    )
+
+
 async def _on_callback(ctx: BridgeContext, *, callback: IncomingCallback) -> None:
     # Telegram принимает один ответ на нажатие: каждая ветка отвечает ровно один раз.
     action = decode_callback(callback.data)
@@ -476,7 +591,14 @@ async def _on_callback(ctx: BridgeContext, *, callback: IncomingCallback) -> Non
                 await _report_closed(ctx, callback=callback)
                 return
             await ctx.messenger.answer_callback(callback_id=callback.callback_id)
-            if not await post_screen(ctx, session=session):
+            record = ctx.state.prompts.get(callback.message_id)
+            # «Экран» под экраном команды присылает такой же: его кнопкам blocked не нужен.
+            after_command = record is not None and record.kind == "command"
+            if after_command:
+                posted = await post_command_screen(ctx, session=session, only_dialog=False)
+            else:
+                posted = await post_screen(ctx, session=session)
+            if not posted:
                 await _drop_keyboard(ctx, message_id=callback.message_id)
 
 
@@ -492,7 +614,12 @@ async def _press_keys(
     # Ответ на нажатие — после send_keys: только так узнаём, жива ли панель.
     session = ctx.state.sessions.get(record.pane_id)
     try:
-        if session is not None and not await _is_blocked(ctx, pane_id=session.pane_id):
+        # Экран после слэш-команды исключение: панель команды терминал ожиданием не считает.
+        if (
+            session is not None
+            and record.kind != "command"
+            and not await _is_blocked(ctx, pane_id=session.pane_id)
+        ):
             # Диалог закрыли без хука: «1» подтвердило бы то, о чём мост не знает.
             await ctx.messenger.answer_callback(
                 callback_id=callback.callback_id, text=CLOSED_QUESTION
@@ -503,17 +630,28 @@ async def _press_keys(
         pressed = session is not None and await ctx.terminal.send_keys(
             pane_id=session.pane_id, keys=keys
         )
-    except HerdrError:
+    except TerminalError:
         await ctx.messenger.answer_callback(callback_id=callback.callback_id)
         raise
     if not pressed:
         await _report_closed(ctx, callback=callback)
         return
-    await ctx.messenger.answer_callback(callback_id=callback.callback_id)
+    pressed_keys = " ".join(KEY_LABELS.get(key, key) for key in keys)
+    verb = "Выбрано" if record.kind == "question" else "Нажато"
+    await ctx.messenger.answer_callback(
+        callback_id=callback.callback_id, text=f"{verb}: {pressed_keys}"
+    )
+    assert session is not None
     # Вариант вопроса с одним выбором отвечает на него сразу. В остальных диалогах
     # клавиши только двигают выбор, поэтому кнопки остаются.
-    if record.kind == "question" and session is not None:
+    if record.kind == "question":
         await close_question(ctx, session=session)
+    elif record.kind in SCREEN_KINDS:
+        # Сообщение с экраном — снимок: без обновления не видно, что сделала клавиша.
+        await ctx.sleep(KEY_SCREEN_DELAY_SECONDS)
+        screen = await ctx.terminal.read_screen(pane_id=session.pane_id)
+        if screen is not None and screen.strip():
+            await refresh_screen(ctx, session, record=record, screen=screen)
 
 
 async def _report_closed(ctx: BridgeContext, *, callback: IncomingCallback) -> None:
@@ -549,7 +687,7 @@ async def _launch(ctx: BridgeContext, *, project: Project) -> None:
                 ctx.state.sessions[pane_id] = Session(
                     pane_id=pane_id, session_id="", cwd=cwd, started_at=ctx.now()
                 )
-    except HerdrError as error:
+    except TerminalError as error:
         await ctx.send_to_project(cwd=cwd, rich=plain(f"Не удалось запустить Claude: {error}"))
         return
     await deliver_pending(ctx, cwd=cwd)

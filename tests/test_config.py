@@ -11,7 +11,7 @@ def test_load_settings_reads_env_file(env_file: Path) -> None:
     assert settings.bot_token == "123:secret-token"
     assert settings.group_chat_id == -1001234567890
     assert settings.user_id == 123456789
-    assert settings.herdr_executable == "herdr"
+    assert settings.rex_executable == "rex"
     assert settings.launch_args == []
     assert settings.no_adopt_cwds == []
     assert settings.workspace_root == Path.home() / "Workspace"

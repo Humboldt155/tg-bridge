@@ -8,12 +8,18 @@ from pydantic import BaseModel
 from tg_bridge.richtext import RichText
 
 
+class TerminalError(RuntimeError):
+    """Терминал не выполнил команду: не запустился, не ответил вовремя или ответил непонятно."""
+
+
 class AgentInfo(BaseModel):
     pane_id: str
     status: Literal["idle", "working", "blocked", "done", "unknown"]
     cwd: Path
     title: str
     workspace_id: str
+    # Имя сессии Rex; им подписываются ответы, когда сессий в проекте несколько.
+    label: str = ""
 
 
 class PromptOutcome(StrEnum):
@@ -40,10 +46,14 @@ class Terminal(Protocol):
         ...
 
     async def open_tab(self, *, cwd: Path, label: str, workspace_id: str | None) -> str:
-        """Возвращает pane_id корневой панели новой вкладки."""
+        """Открывает новый терминал в папке проекта и возвращает pane_id его панели."""
         ...
 
     async def start_claude(self, *, pane_id: str, continue_session: bool) -> bool: ...
+
+    async def shell_in_foreground(self, *, pane_id: str) -> bool | None:
+        """True — в панели осталась одна оболочка, программ в ней нет. None — панели нет."""
+        ...
 
 
 class Button(BaseModel):
@@ -123,6 +133,12 @@ class Messenger(Protocol):
     async def set_reaction(self, *, message_id: int, emoji: str) -> None: ...
 
     async def clear_keyboard(self, *, message_id: int) -> None: ...
+
+    async def edit_text(
+        self, *, message_id: int, rich: RichText, keyboard: Keyboard | None
+    ) -> None:
+        """Заменяет текст и кнопки отправленного сообщения; `keyboard=None` убирает кнопки."""
+        ...
 
     async def answer_callback(self, *, callback_id: str, text: str | None = None) -> None: ...
 

@@ -123,7 +123,7 @@ def run_script(socket_path: Path) -> Callable[..., subprocess.CompletedProcess[s
     ) -> subprocess.CompletedProcess[str]:
         env = {"PATH": os.environ["PATH"], "TG_BRIDGE_SOCKET": str(socket_path)}
         if pane_id is not None:
-            env["HERDR_PANE_ID"] = pane_id
+            env["REX_BLOCK"] = pane_id
         return _run_orphaned(argv or [str(script), *args], stdin=stdin, env=env, cwd=cwd)
 
     return run
@@ -150,7 +150,7 @@ async def test_hook_delivers_event_with_pane_id(
 @pytest.mark.parametrize(
     "case",
     [
-        pytest.param("outside_herdr", id="outside_herdr"),
+        pytest.param("outside_rex", id="outside_rex"),
         pytest.param("subagent", id="subagent"),
         pytest.param("channels_ancestor", id="channels_ancestor"),
     ],
@@ -158,7 +158,7 @@ async def test_hook_delivers_event_with_pane_id(
 async def test_hook_stays_silent(
     bridge: RawServer, run_script: Callable[..., subprocess.CompletedProcess[str]], case: str
 ) -> None:
-    if case == "outside_herdr":
+    if case == "outside_rex":
         result = await _run_in_thread(run_script, HOOK, stdin=json.dumps(EVENT), pane_id=None)
     elif case == "subagent":
         stdin = json.dumps({**EVENT, "agent_id": "a1"})
@@ -236,7 +236,7 @@ def test_hook_with_garbage_stdin_exits_zero(
     ("case", "expected"),
     [
         pytest.param("no_bridge", "Мост Telegram не запущен", id="no_bridge"),
-        pytest.param("outside_herdr", "Команда работает только в панели Herdr", id="outside_herdr"),
+        pytest.param("outside_rex", "Команда работает только в панели Rex", id="outside_rex"),
         pytest.param("missing_file", "Файл не найден:", id="missing_file"),
     ],
 )
@@ -250,7 +250,7 @@ def test_tg_send_errors(
     existing.write_text("данные", encoding="utf-8")
     if case == "missing_file":
         result = run_script(TG_SEND, str(tmp_path / "нет.txt"))
-    elif case == "outside_herdr":
+    elif case == "outside_rex":
         result = run_script(TG_SEND, str(existing), pane_id=None)
     else:
         result = run_script(TG_SEND, str(existing))

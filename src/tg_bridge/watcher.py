@@ -1,7 +1,7 @@
 """Наблюдатель за панелями: ловит то, о чём хуки Claude Code не сообщают.
 
 Хук не срабатывает, если ход оборвали без `Stop` или диалог появился без события, и когда
-панель закрыли. Поэтому состояние панели из Herdr сверяется с состоянием моста.
+панель закрыли. Поэтому состояние панели из Rex сверяется с состоянием моста.
 """
 
 from datetime import datetime
@@ -57,11 +57,13 @@ async def handle_session_tick(ctx: BridgeContext, *, pane_id: str, agent: AgentI
     before = ctx.state.model_dump_json()
     try:
         if agent is None:
-            # Список Herdr может на тик отстать от только что открытой панели.
+            # Список Rex может на тик отстать от только что открытой панели.
             if _count_quiet(session, reason=PANE_MISSING) >= QUIET_TICKS:
                 await close_prompts(ctx, pane_id=pane_id)
                 del ctx.state.sessions[pane_id]
         else:
+            # Сессию Rex могли переименовать, а подхваченная сессия имени ещё не знает.
+            session.label = agent.label or None
             await _watch_pane(ctx, session=session, agent=agent)
     finally:
         # Сбой отправки не должен оставить на диске состояние, которое разошлось с памятью.
@@ -80,8 +82,11 @@ def _count_quiet(session: Session, *, reason: str) -> int:
 
 
 def _quiet_reason(ctx: BridgeContext, *, session: Session, agent: AgentInfo) -> str | None:
-    has_prompts = any(prompt.pane_id == session.pane_id for prompt in ctx.state.prompts.values())
-    if agent.status != "blocked" and (has_prompts or session.open_question is not None):
+    prompts = [prompt for prompt in ctx.state.prompts.values() if prompt.pane_id == session.pane_id]
+    has_prompts = bool(prompts)
+    # Экран после слэш-команды живёт и без blocked: панель команды терминал ожиданием не считает.
+    has_dialogs = any(prompt.kind != "command" for prompt in prompts)
+    if agent.status != "blocked" and (has_dialogs or session.open_question is not None):
         return QUESTION_NOT_BLOCKED
     # Снимок экрана тоже запись в prompts: пока она жива, повторно его не шлём.
     if agent.status == "blocked" and session.open_question is None and not has_prompts:
@@ -97,7 +102,7 @@ async def _watch_pane(ctx: BridgeContext, *, session: Session, agent: AgentInfo)
         session.quiet_reason = None
         session.quiet_ticks = 0
         return
-    # Пауза отсеивает гонку с хуком: PreToolUse приходит раньше, чем Herdr покажет blocked.
+    # Пауза отсеивает гонку с хуком: PreToolUse приходит раньше, чем Rex покажет blocked.
     if _count_quiet(session, reason=reason) < QUIET_TICKS:
         return
 

@@ -7,8 +7,15 @@ import httpx
 import pytest
 
 from tests.conftest import FakeBotApi, FakeClock
-from tg_bridge.ports import Button, IncomingCallback, IncomingMessage, TopicMissing, TopicRenamed
-from tg_bridge.richtext import Entity, RichText
+from tg_bridge.ports import (
+    Button,
+    IncomingCallback,
+    IncomingMessage,
+    Keyboard,
+    TopicMissing,
+    TopicRenamed,
+)
+from tg_bridge.richtext import Entity, RichText, monospace
 from tg_bridge.telegram_api import TelegramClient, TelegramError, parse_update
 
 CHAT_ID = -1001234567890
@@ -353,6 +360,73 @@ async def test_clear_keyboard_payload(bot_api: FakeBotApi, clock: FakeClock) -> 
         "message_id": 8,
         "reply_markup": {"inline_keyboard": []},
     }
+
+
+async def test_set_commands_sets_menu_of_bridge_group_only(
+    bot_api: FakeBotApi, clock: FakeClock
+) -> None:
+    client = make_client(bot_api=bot_api, clock=clock)
+
+    await client.set_commands(commands=[("clear", "Новая беседа"), ("restart", "Перезапуск")])
+
+    assert bot_api.json_of(bot_api.calls("setMyCommands")[0]) == {
+        "commands": [
+            {"command": "clear", "description": "Новая беседа"},
+            {"command": "restart", "description": "Перезапуск"},
+        ],
+        "scope": {"type": "chat", "chat_id": CHAT_ID},
+    }
+
+
+@pytest.mark.parametrize(
+    ("keyboard", "expected_markup"),
+    [
+        pytest.param(
+            [[Button(text="Enter", data="k|p1|enter")]],
+            {"inline_keyboard": [[{"text": "Enter", "callback_data": "k|p1|enter"}]]},
+            id="with_keyboard",
+        ),
+        pytest.param(None, {"inline_keyboard": []}, id="keyboard_removed"),
+    ],
+)
+async def test_edit_text_payload(
+    keyboard: Keyboard | None, expected_markup: dict[str, Any], bot_api: FakeBotApi, clock: FakeClock
+) -> None:
+    client = make_client(bot_api=bot_api, clock=clock)
+
+    await client.edit_text(message_id=8, rich=monospace("экран"), keyboard=keyboard)
+
+    assert bot_api.json_of(bot_api.calls("editMessageText")[0]) == {
+        "chat_id": CHAT_ID,
+        "message_id": 8,
+        "text": "экран",
+        "entities": [{"type": "pre", "offset": 0, "length": 5}],
+        "reply_markup": expected_markup,
+    }
+
+
+@pytest.mark.parametrize(
+    ("description", "logged"),
+    [
+        pytest.param("Bad Request: message is not modified", False, id="same_screen_is_not_a_failure"),
+        pytest.param("Bad Request: message to edit not found", True, id="deleted_message_is_logged"),
+    ],
+)
+async def test_edit_text_error_is_never_raised(
+    description: str,
+    logged: bool,
+    bot_api: FakeBotApi,
+    clock: FakeClock,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    bot_api.respond("editMessageText", error_body(code=400, description=description))
+    client = make_client(bot_api=bot_api, clock=clock)
+
+    with caplog.at_level(logging.WARNING):
+        await client.edit_text(message_id=8, rich=monospace("экран"), keyboard=None)
+
+    assert any(description in record.getMessage() for record in caplog.records) is logged
+    assert FakeBotApi.TOKEN not in caplog.text
 
 
 @pytest.mark.parametrize(

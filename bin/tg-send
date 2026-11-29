@@ -33,9 +33,9 @@ def read_reply(client: socket.socket) -> bytes:
 def main() -> None:
     if len(sys.argv) not in (2, 3):
         fail("Использование: tg-send <путь> [подпись]")
-    pane_id = os.environ.get("HERDR_PANE_ID")
+    pane_id = os.environ.get("REX_BLOCK")
     if not pane_id:
-        fail("Команда работает только в панели Herdr")
+        fail("Команда работает только в панели Rex")
     path = os.path.abspath(sys.argv[1])
     if not os.path.isfile(path):
         fail(f"Файл не найден: {path}")

@@ -2,6 +2,7 @@ from typing import Any
 
 import pytest
 
+from tests import conftest as screens
 from tests.conftest import COLOR_QUESTION
 from tg_bridge.ports import Keyboard
 from tg_bridge.prompts import (
@@ -14,6 +15,7 @@ from tg_bridge.prompts import (
     encode_keys,
     encode_launch,
     encode_screen,
+    input_box_visible,
     keypad,
 )
 from tg_bridge.richtext import MESSAGE_LIMIT, utf16_len
@@ -272,3 +274,33 @@ def test_decode_rejects_unknown_keys(data: str) -> None:
 def test_encode_rejects_unknown_key() -> None:
     with pytest.raises(ValueError):
         encode_keys(pane_id=PANE, keys=["enter", "rm -rf"])
+
+
+def test_keypad_fits_rex_block_id() -> None:
+    pane_id = "block:01a221ce-f9c9-7daf-adff-68270bfeae91"
+
+    keyboard = keypad(pane_id=pane_id)
+
+    actions = [decode_callback(button.data) for row in keyboard for button in row]
+    assert all(action is not None and action.pane_id == pane_id for action in actions)
+    assert all(len(button.data.encode("utf-8")) <= 64 for row in keyboard for button in row)
+
+
+@pytest.mark.parametrize(
+    ("screen", "expected"),
+    [
+        pytest.param(screens.SCREEN_IDLE, True, id="idle"),
+        pytest.param(screens.SCREEN_TYPED, True, id="multiline_draft"),
+        pytest.param(screens.SCREEN_WORKING, True, id="working"),
+        pytest.param(screens.SCREEN_NARROW_IDLE, True, id="narrow_terminal"),
+        pytest.param(screens.SCREEN_SWITCH_MODEL, False, id="switch_model_dialog"),
+        pytest.param(screens.SCREEN_MODEL_PICKER, False, id="model_picker"),
+        pytest.param(screens.SCREEN_STATUS_PANEL, False, id="status_panel"),
+        pytest.param(screens.SCREEN_RESUME_PICKER, False, id="resume_picker"),
+        pytest.param(screens.SCREEN_EFFORT_PANEL, False, id="effort_panel"),
+        pytest.param(screens.SCREEN_TRUST_DIALOG, False, id="trust_dialog"),
+        pytest.param("", False, id="empty"),
+    ],
+)
+def test_input_box_visible(screen: str, expected: bool) -> None:
+    assert input_box_visible(screen) is expected

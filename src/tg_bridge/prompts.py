@@ -40,13 +40,19 @@ ARGUMENTS_LIMIT = 1000
 # Запас под строку «Сессия <pane_id>:»: с ней экран всё равно должен влезть в одно сообщение.
 SCREEN_RESERVE = 64
 CUSTOM_ANSWER_HINT = "Или ответь текстом"
+_INPUT_BOX_RULE = "───"
+_INPUT_PROMPT = "❯"
 
-type PromptKind = Literal["question", "multi", "plan", "permission", "screen"]
+type PromptKind = Literal["question", "multi", "plan", "permission", "screen", "command"]
+# Снимки экрана: у них нет вариантов ответа, только клавиатура.
+SCREEN_KINDS: frozenset[PromptKind] = frozenset({"screen", "command"})
 
 _LAUNCH_THREAD = re.compile(r"[0-9]+")
 # Кнопка шлёт в панель только клавиши навигации и цифры: данные нажатия приходят извне,
 # и произвольная строка в них не должна попасть в терминал.
 ALLOWED_KEYS = frozenset({*"123456789", "up", "down", "tab", "enter", "escape"})
+# Подписи клавиш во всплывающем ответе на нажатие.
+KEY_LABELS = {"up": "↑", "down": "↓", "tab": "Tab", "enter": "Enter", "escape": "Esc"}
 _KEYPAD_KEYS = [
     [("1", "1"), ("2", "2"), ("3", "3"), ("4", "4")],
     [("↑", "up"), ("↓", "down"), ("Tab", "tab")],
@@ -231,10 +237,24 @@ def _tail(text: str, *, limit: int) -> str:
     return tail
 
 
-def build_screen(*, pane_id: str, screen: str) -> PromptMessage:
+def input_box_visible(screen: str) -> bool:
+    """Есть ли на экране Claude Code поле ввода: строка `❯` сразу под горизонтальной линией.
+
+    Диалог или панель слэш-команды (`/model`, `/usage`) рисуются на месте поля ввода. Других
+    признаков нет: о таких диалогах Claude Code не сообщает ни хуку, ни терминалу."""
+    lines = screen.splitlines()
+    return any(
+        above.startswith(_INPUT_BOX_RULE) and line.startswith(_INPUT_PROMPT)
+        for above, line in zip(lines, lines[1:])
+    )
+
+
+def build_screen(
+    *, pane_id: str, screen: str, kind: Literal["screen", "command"] = "screen"
+) -> PromptMessage:
     # Внизу экрана — сам диалог, поэтому при обрезке оставляем последние строки.
     text = _tail(screen.rstrip(), limit=MESSAGE_LIMIT - SCREEN_RESERVE)
-    return PromptMessage(rich=monospace(text), keyboard=keypad(pane_id=pane_id), kind="screen")
+    return PromptMessage(rich=monospace(text), keyboard=keypad(pane_id=pane_id), kind=kind)
 
 
 def build_stored(*, pane_id: str, question: StoredQuestion) -> PromptMessage:
@@ -275,9 +295,26 @@ async def post_prompt(
     )
 
 
+async def refresh_screen(
+    ctx: BridgeContext, session: Session, *, record: OpenPrompt, screen: str
+) -> None:
+    """Показывает в сообщении с экраном то, что на экране сейчас. Если диалог закрыт,
+    кнопки снимаются: в сообщении остаётся итог, например «Set model to …»."""
+    assert record.kind in SCREEN_KINDS
+    dialog_open = not input_box_visible(screen)
+    message = build_screen(pane_id=session.pane_id, screen=screen, kind=record.kind)
+    header = session_header(ctx.state.sessions.values(), session=session)
+    rich = concat([plain(header), message.rich], separator="\n") if header else message.rich
+    if not dialog_open:
+        ctx.state.prompts.pop(record.message_id, None)
+    await ctx.messenger.edit_text(
+        message_id=record.message_id, rich=rich, keyboard=message.keyboard if dialog_open else None
+    )
+
+
 def has_open_question_message(prompts: Iterable[OpenPrompt], *, pane_id: str) -> bool:
     """Снимок экрана вопросом не считается: у него нет вариантов ответа."""
-    return any(prompt.pane_id == pane_id and prompt.kind != "screen" for prompt in prompts)
+    return any(prompt.pane_id == pane_id and prompt.kind not in SCREEN_KINDS for prompt in prompts)
 
 
 async def close_question(ctx: BridgeContext, *, session: Session) -> None:
@@ -286,8 +323,11 @@ async def close_question(ctx: BridgeContext, *, session: Session) -> None:
     await close_prompts(ctx, pane_id=session.pane_id)
 
 
-async def close_prompts(ctx: BridgeContext, *, pane_id: str) -> None:
+async def close_prompts(
+    ctx: BridgeContext, *, pane_id: str, kind: PromptKind | None = None
+) -> None:
+    """`kind` — закрыть только сообщения этого вида; без него — все сообщения панели."""
     for message_id, prompt in list(ctx.state.prompts.items()):
-        if prompt.pane_id == pane_id:
+        if prompt.pane_id == pane_id and kind in (None, prompt.kind):
             del ctx.state.prompts[message_id]
             await ctx.messenger.clear_keyboard(message_id=message_id)

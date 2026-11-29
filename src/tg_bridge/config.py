@@ -19,7 +19,7 @@ class Settings(BaseModel):
     inbox_dir: Path
     socket_path: Path
     transcribe_script: Path
-    herdr_executable: str = "herdr"
+    rex_executable: str = "rex"
     launch_args: list[str] = Field(default_factory=list)
     # Проекты, чьих живых агентов мост не подхватывает: например, manager с --channels.
     no_adopt_cwds: list[Path] = Field(default_factory=list)

@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+import re
 import tempfile
 from collections.abc import AsyncIterator, Iterator
 from datetime import UTC, datetime, timedelta
@@ -14,8 +15,7 @@ from pydantic import BaseModel
 from tg_bridge.config import Settings
 from tg_bridge.context import BridgeContext
 from tg_bridge.dispatcher import InlineDispatcher, QueueDispatcher
-from tg_bridge.herdr import HerdrError
-from tg_bridge.ports import AgentInfo, Keyboard, PromptOutcome, TopicMissing
+from tg_bridge.ports import AgentInfo, Keyboard, PromptOutcome, TerminalError, TopicMissing
 from tg_bridge.richtext import RichText
 from tg_bridge.state import BridgeState, PendingText, StateStore
 
@@ -72,53 +72,183 @@ def env_file(tmp_path: Path) -> Path:
     return path
 
 
-# Заглушка herdr: дописывает аргументы каждого вызова в отдельный файл (через NUL, чтобы
-# многострочный текст и пробелы не сливались) и отвечает из файлов сценария по ключу
-# «<команда>-<подкоманда>»: `<ключ>.out` в stdout, `<ключ>.err` в stderr, `<ключ>.rc` — код выхода.
-FAKE_HERDR = """#!/bin/sh
-base="$(dirname "$0")/herdr_state"
-key="$1-$2"
+# Заглушка rex: записывает аргументы и stdin каждого вызова и отвечает из файлов сценария.
+# Ключ ответа — команда (`send`, `capture`), а для `rex do` — `do-<имя скрипта>`: имя стоит
+# в первой строке скрипта. Ответ `<ключ>.<N>.*` идёт на N-й вызов с этим ключом, `<ключ>.*` —
+# на остальные: так тест задаёт, что панель отвечает на каждом опросе.
+FAKE_REX = """#!/bin/sh
+base="$(dirname "$0")/rex_state"
+key="$1"
+if [ "$1" = "do" ]; then
+  key="do-$(printf '%s' "$3" | sed -n '1s/^local SCRIPT = "\\([a-z_]*\\)".*/\\1/p')"
+fi
 mkdir -p "$base/calls"
-n=$(ls "$base/calls" | wc -l)
-printf '%s\\0' "$@" > "$base/calls/$(printf '%04d' "$n")"
-[ -f "$base/$key.sleep" ] && sleep "$(cat "$base/$key.sleep")"
-[ -f "$base/$key.out" ] && cat "$base/$key.out"
-[ -f "$base/$key.err" ] && cat "$base/$key.err" >&2
-if [ -f "$base/$key.rc" ]; then exit "$(cat "$base/$key.rc")"; fi
+n=$(ls "$base/calls" | grep -c 'args$')
+call="$base/calls/$(printf '%04d' "$n")"
+printf '%s\\0' "$@" > "$call.args"
+printf '%s' "${REX_BLOCK-}" > "$call.block"
+cat > "$call.stdin"
+count=$(cat "$base/$key.count" 2>/dev/null || echo 0)
+echo $((count + 1)) > "$base/$key.count"
+step="$key.$count"
+[ -f "$base/$step.rc" ] || step="$key"
+[ -f "$base/$step.sleep" ] && sleep "$(cat "$base/$step.sleep")"
+[ -f "$base/$step.out" ] && cat "$base/$step.out"
+[ -f "$base/$step.err" ] && cat "$base/$step.err" >&2
+if [ -f "$base/$step.rc" ]; then exit "$(cat "$base/$step.rc")"; fi
 exit 0
 """
 
+REX_SCRIPT_NAME = re.compile(r'local SCRIPT = "([a-z_]+)"')
 
-class FakeHerdr:
+
+class RexCall(BaseModel):
+    # У `rex do` вместо текста скрипта стоит его имя в угловых скобках.
+    args: list[str]
+    stdin: str = ""
+    # Значение REX_BLOCK, с которым запущена команда.
+    own_pane: str = ""
+
+
+class FakeRex:
     def __init__(self, root: Path) -> None:
-        self.executable = root / "herdr"
-        self.state_dir = root / "herdr_state"
+        self.executable = root / "rex"
+        self.state_dir = root / "rex_state"
         self.state_dir.mkdir()
-        self.executable.write_text(FAKE_HERDR)
+        self.executable.write_text(FAKE_REX)
         self.executable.chmod(0o755)
 
-    def respond(self, command: str, *, stdout: str = "", stderr: str = "", returncode: int = 0) -> None:
-        """`command` — первые два аргумента CLI через дефис, например `agent-prompt`."""
-        (self.state_dir / f"{command}.out").write_text(stdout)
-        (self.state_dir / f"{command}.err").write_text(stderr)
-        (self.state_dir / f"{command}.rc").write_text(str(returncode))
+    def respond(
+        self,
+        command: str,
+        *,
+        stdout: str = "",
+        stderr: str = "",
+        returncode: int = 0,
+        call_index: int | None = None,
+    ) -> None:
+        """`command` — команда CLI (`send-key`) или `do-<имя скрипта>`.
+
+        `call_index` — номер вызова этой команды с нуля; без него ответ идёт на все вызовы,
+        которым не задан свой.
+        """
+        step = command if call_index is None else f"{command}.{call_index}"
+        (self.state_dir / f"{step}.out").write_text(stdout)
+        (self.state_dir / f"{step}.err").write_text(stderr)
+        (self.state_dir / f"{step}.rc").write_text(str(returncode))
 
     def hang(self, command: str, *, seconds: float) -> None:
         (self.state_dir / f"{command}.sleep").write_text(str(seconds))
 
-    def calls(self) -> list[list[str]]:
+    def calls(self) -> list[RexCall]:
         calls_dir = self.state_dir / "calls"
         if not calls_dir.exists():
             return []
-        return [
-            (calls_dir / name).read_text().split("\0")[:-1]
-            for name in sorted(path.name for path in calls_dir.iterdir())
-        ]
+        calls: list[RexCall] = []
+        for path in sorted(calls_dir.glob("*.args")):
+            args = path.read_text().split("\0")[:-1]
+            if args[:2] == ["do", "-e"]:
+                name = REX_SCRIPT_NAME.match(args[2])
+                args[2] = f"<{name.group(1) if name else '?'}>"
+            calls.append(
+                RexCall(
+                    args=args,
+                    stdin=path.with_suffix(".stdin").read_text(),
+                    own_pane=path.with_suffix(".block").read_text(),
+                )
+            )
+        return calls
 
 
 @pytest.fixture
-def fake_herdr(tmp_path: Path) -> FakeHerdr:
-    return FakeHerdr(root=tmp_path)
+def fake_rex(tmp_path: Path) -> FakeRex:
+    return FakeRex(root=tmp_path)
+
+
+# Низ экрана Claude Code 2.1.332 в разных состояниях, снят из живой сессии.
+SCREEN_IDLE = """● ок
+
+✻ Cooked for 1s · done 7:00 AM
+                                                            ◐ medium · /effort
+────────────────────────────────────────────────────────────────────────────────
+❯ 
+────────────────────────────────────────────────────────────────────────────────
+  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← for agents"""
+
+SCREEN_TYPED = """● ок
+
+────────────────────────────────────────────────────────────────────────────────
+❯ Посчитай медленно от 1 до 30, каждое число с новой строки, и после каждого
+  числа напиши одно предложение.
+────────────────────────────────────────────────────────────────────────────────
+  ⏵⏵ bypass permissions on (shift+tab to cycle)"""
+
+SCREEN_WORKING = """* Forming… (1s · ↓ 23 tokens · thinking)
+  ⎿  Tip: Hit shift+tab to cycle between manual mode, auto-accept edit mode, and
+     plan mode
+
+────────────────────────────────────────────────────────────────────────────────
+❯ 
+────────────────────────────────────────────────────────────────────────────────
+  ⏵⏵ bypass permissions on (shift+tab to cycle) · esc to interrupt"""
+
+SCREEN_NARROW_IDLE = """❯ /effort
+  ⎿  Cancelled
+
+─────────────────────────────────
+❯ 
+─────────────────────────────────
+  ⏵⏵ bypass permissions on (shift+tab to cycle)"""
+
+SCREEN_SWITCH_MODEL = """✻ Sautéed for 1m 13s · done 7:33 AM
+▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔
+  Switch model?
+  Your next response will be slower and use more tokens
+
+  ❯ 1. Yes, switch to Sonnet 5.5
+    2. No, go back
+
+  Enter to confirm · Esc to cancel"""
+
+SCREEN_MODEL_PICKER = """    3.  Fable 5.2              For your toughest challenges
+    4.  Sonnet 5.5             Most efficient for simpler tasks
+  ❯ 5.  Haiku 5.5 ✔            Fastest for quick answers
+    ↓ 1 more
+
+  ◐ Medium effort (default) ←/→ to adjust
+
+  s to use this session only · Enter to save · Esc to cancel"""
+
+SCREEN_STATUS_PANEL = """  Model:             haiku (claude-haiku-5-5)
+  MCP servers:       3 connected · /mcp
+  Setting sources:   User settings
+
+  ←/→ to switch · Esc to close"""
+
+SCREEN_RESUME_PICKER = """  │ ⌕ Search…                                                                │
+  ╰──────────────────────────────────────────────────────────────────────────╯
+    probe2
+
+  ❯ Попытка 1
+    46 minutes ago · HEAD · 474KB
+
+  Type to search · Enter to resume · Esc to close"""
+
+SCREEN_EFFORT_PANEL = """         Faster                             Smarter
+         ──────────▲───────────────────────────────      Ultracode  off
+         low     medium     high     xhigh      max      Tab to toggle
+
+  ←/→ to adjust · s to use this session only · Enter to save · Esc to cancel"""
+
+SCREEN_TRUST_DIALOG = """────────────────────────────────────────────────────────────────────────────────
+ Accessing workspace:
+
+ Quick safety check: Is this a project you created or one you trust?
+
+ ❯ No, exit
+   Yes, I trust this folder
+
+ Enter to confirm · Esc to cancel"""
 
 
 class FakeClock:
@@ -201,6 +331,12 @@ class SentDocument(BaseModel):
     silent: bool
 
 
+class EditedText(BaseModel):
+    message_id: int
+    rich: RichText
+    keyboard: Keyboard | None = None
+
+
 class FakeMessenger:
     """Подставной Messenger: запоминает каждый вызов, выдаёт возрастающие номера.
 
@@ -217,6 +353,7 @@ class FakeMessenger:
         self.topics: list[str] = []
         self.reactions: list[tuple[int, str]] = []
         self.cleared_keyboards: list[int] = []
+        self.edits: list[EditedText] = []
         self.callback_answers: list[tuple[str, str | None]] = []
         self.downloads: list[tuple[str, Path]] = []
         # Содержимое файлов для download_file по file_id; неизвестный file_id — пустой файл.
@@ -315,6 +452,12 @@ class FakeMessenger:
         self.calls.append("clear_keyboard")
         self.cleared_keyboards.append(message_id)
 
+    async def edit_text(
+        self, *, message_id: int, rich: RichText, keyboard: Keyboard | None
+    ) -> None:
+        self.calls.append("edit_text")
+        self.edits.append(EditedText(message_id=message_id, rich=rich, keyboard=keyboard))
+
     async def answer_callback(self, *, callback_id: str, text: str | None = None) -> None:
         self.calls.append("answer_callback")
         self.callback_answers.append((callback_id, text))
@@ -336,7 +479,7 @@ class FakeTerminal:
         self.agents: list[AgentInfo] = []
         self.prompt_outcome = PromptOutcome.ACCEPTED
         # Ответы prompt по очереди (исход или ошибка); пустая очередь — prompt_error/prompt_outcome.
-        self.prompt_results: list[PromptOutcome | HerdrError] = []
+        self.prompt_results: list[PromptOutcome | TerminalError] = []
         # False — панели нет: send_keys, send_text и start_claude вернут False.
         self.pane_exists = True
         self.screen: str | None = ""
@@ -348,14 +491,16 @@ class FakeTerminal:
         self.opened_tabs: list[tuple[Path, str, str | None]] = []
         self.started: list[tuple[str, bool]] = []
         # Ошибка, которую бросит prompt вместо ответа.
-        self.prompt_error: HerdrError | None = None
+        self.prompt_error: TerminalError | None = None
         # Ошибка, которую бросит list_agents вместо списка.
-        self.list_agents_error: HerdrError | None = None
+        self.list_agents_error: TerminalError | None = None
         # Ошибки, которые бросят send_keys и read_screen вместо ответа.
-        self.send_keys_error: HerdrError | None = None
-        self.read_screen_error: HerdrError | None = None
+        self.send_keys_error: TerminalError | None = None
+        self.read_screen_error: TerminalError | None = None
         # Ответы start_claude по очереди; пустая очередь — ответ по pane_exists.
         self.start_results: list[bool] = []
+        # Ответы shell_in_foreground по очереди; пустая очередь — оболочка, а без панели None.
+        self.shell_results: list[bool | None] = []
         # Имена всех вызванных методов по порядку.
         self.calls: list[str] = []
 
@@ -370,7 +515,7 @@ class FakeTerminal:
         self.prompts.append((pane_id, text))
         if self.prompt_results:
             result = self.prompt_results.pop(0)
-            if isinstance(result, HerdrError):
+            if isinstance(result, TerminalError):
                 raise result
             return result
         if self.prompt_error is not None:
@@ -407,6 +552,12 @@ class FakeTerminal:
         if self.start_results:
             return self.start_results.pop(0)
         return self.pane_exists
+
+    async def shell_in_foreground(self, *, pane_id: str) -> bool | None:
+        self.calls.append("shell_in_foreground")
+        if self.shell_results:
+            return self.shell_results.pop(0)
+        return True if self.pane_exists else None
 
 
 class WallClock:
@@ -456,12 +607,31 @@ def settings(tmp_path: Path, workspace: Path) -> Settings:
     )
 
 
+class FakePauses:
+    """Паузы моста: не ждёт, а записывает длительность и что терминал успел до паузы."""
+
+    def __init__(self, terminal: FakeTerminal) -> None:
+        self._terminal = terminal
+        self.seconds: list[float] = []
+        self.terminal_calls_before: list[list[str]] = []
+
+    async def sleep(self, seconds: float) -> None:
+        self.seconds.append(seconds)
+        self.terminal_calls_before.append(list(self._terminal.calls))
+
+
+@pytest.fixture
+def pauses(terminal: FakeTerminal) -> FakePauses:
+    return FakePauses(terminal)
+
+
 @pytest.fixture
 def ctx(
     settings: Settings,
     messenger: FakeMessenger,
     terminal: FakeTerminal,
     wall_clock: WallClock,
+    pauses: "FakePauses",
 ) -> BridgeContext:
     return BridgeContext(
         settings=settings,
@@ -471,6 +641,7 @@ def ctx(
         terminal=terminal,
         now=wall_clock.now,
         dispatcher=InlineDispatcher(),
+        sleep=pauses.sleep,
     )
 
 

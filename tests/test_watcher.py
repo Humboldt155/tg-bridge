@@ -4,8 +4,7 @@ from pathlib import Path
 import pytest
 
 from tg_bridge.context import BridgeContext
-from tg_bridge.herdr import HerdrError
-from tg_bridge.ports import AgentInfo
+from tg_bridge.ports import AgentInfo, TerminalError
 from tg_bridge.state import BridgeState, OpenPrompt, Session, StoredQuestion
 from tg_bridge.watcher import handle_session_tick, purge_expired_pending, tick_interval
 from tests.conftest import COLOR_QUESTION, FakeMessenger, FakeTerminal, pending, pending_texts
@@ -252,8 +251,8 @@ async def test_read_screen_error_leaves_disk_consistent(
 ) -> None:
     session = add_session(ctx, led_by_telegram=True)
     await handle_session_tick(ctx, pane_id=PANE, agent=make_agent("blocked"))
-    terminal.read_screen_error = HerdrError("нет связи")
-    with pytest.raises(HerdrError):
+    terminal.read_screen_error = TerminalError("нет связи")
+    with pytest.raises(TerminalError):
         await handle_session_tick(ctx, pane_id=PANE, agent=make_agent("blocked"))
     stored = ctx.store.load().sessions[PANE]
     assert (stored.quiet_reason, stored.quiet_ticks) == (session.quiet_reason, session.quiet_ticks)
@@ -342,3 +341,57 @@ def test_tick_interval_slows_down_after_purge() -> None:
     purge_expired_pending(state, now=NOW)
 
     assert tick_interval(state) == 15.0
+
+
+@pytest.mark.parametrize(
+    ("known", "reported", "expected"),
+    [
+        pytest.param(None, "tg-search", "tg-search", id="learned"),
+        pytest.param("old-name", "tg-search", "tg-search", id="renamed_in_rex"),
+        pytest.param("tg-search", "", None, id="terminal_without_labels"),
+    ],
+)
+async def test_tick_keeps_rex_session_label_current(
+    ctx: BridgeContext, known: str | None, reported: str, expected: str | None
+) -> None:
+    session = add_session(ctx, label=known)
+    agent = make_agent("idle").model_copy(update={"label": reported})
+
+    await handle_session_tick(ctx, pane_id=PANE, agent=agent)
+
+    assert session.label == expected
+    assert ctx.store.load().sessions[PANE].label == expected
+
+
+@pytest.mark.parametrize(
+    ("kind", "expected_cleared"),
+    [
+        pytest.param("command", [], id="command_screen_survives"),
+        pytest.param("screen", [500], id="dialog_screen_is_closed"),
+    ],
+)
+async def test_keypad_of_pane_that_is_not_blocked(
+    ctx: BridgeContext, messenger: FakeMessenger, kind: str, expected_cleared: list[int]
+) -> None:
+    add_session(ctx)
+    add_prompt(ctx, kind=kind)
+
+    for _ in range(3):
+        await handle_session_tick(ctx, pane_id=PANE, agent=make_agent("done"))
+
+    assert messenger.cleared_keyboards == expected_cleared
+    assert (500 in ctx.state.prompts) is (kind == "command")
+
+
+async def test_real_dialog_after_command_screen_is_not_duplicated(
+    ctx: BridgeContext, messenger: FakeMessenger, terminal: FakeTerminal
+) -> None:
+    ctx.state.away = True
+    add_session(ctx)
+    add_prompt(ctx, kind="command")
+    terminal.screen = "Do you want to proceed?"
+
+    for _ in range(3):
+        await handle_session_tick(ctx, pane_id=PANE, agent=make_agent("blocked"))
+
+    assert messenger.texts == []

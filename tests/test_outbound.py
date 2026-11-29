@@ -2,10 +2,11 @@ from pathlib import Path
 
 import pytest
 
-from tests.conftest import COLOR_QUESTION, FakeMessenger, WallClock
+from tests.conftest import COLOR_QUESTION, FakeMessenger, FakeTerminal, WallClock
 from tg_bridge.context import BridgeContext
 from tg_bridge.events import HookEvent, SendFileRequest
 from tg_bridge.outbound import handle_hook_event, handle_send_file, send_answer
+from tg_bridge.ports import AgentInfo
 from tg_bridge.telegram_api import TelegramError
 from tg_bridge.richtext import (
     FILE_THRESHOLD,
@@ -341,6 +342,29 @@ async def test_older_session_answer_is_labelled(
     await stop(ctx, pane_id="new", cwd=cwd, answer="Новый ответ")
 
     assert sent_texts(messenger) == ["Сессия old:\nСтарый ответ", "Новый ответ"]
+
+
+async def test_older_session_answer_is_labelled_with_rex_session_name(
+    ctx: BridgeContext,
+    messenger: FakeMessenger,
+    terminal: FakeTerminal,
+    workspace: Path,
+    wall_clock: WallClock,
+) -> None:
+    cwd = project_dir(workspace=workspace)
+    ctx.state.away = True
+    terminal.agents = [
+        AgentInfo(
+            pane_id="old", status="idle", cwd=cwd, title="t", workspace_id="session:1", label="acme"
+        )
+    ]
+    await start(ctx, pane_id="old", cwd=cwd, session_id="s1")
+    wall_clock.advance(seconds=60)
+    await start(ctx, pane_id="new", cwd=cwd, session_id="s2")
+
+    await stop(ctx, pane_id="old", cwd=cwd, answer="Старый ответ")
+
+    assert sent_texts(messenger) == ["Сессия acme:\nСтарый ответ"]
 
 
 async def test_deleted_topic_is_recreated_and_answer_delivered(

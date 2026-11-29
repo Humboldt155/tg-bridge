@@ -1,11 +1,17 @@
 from pathlib import Path
+from typing import Literal
 
 from pydantic import BaseModel
 
 from tg_bridge.context import BridgeContext
-from tg_bridge.herdr import HerdrError
-from tg_bridge.ports import AgentInfo, Button, Keyboard, PromptOutcome
-from tg_bridge.prompts import build_screen, encode_launch, post_prompt
+from tg_bridge.ports import AgentInfo, Button, Keyboard, PromptOutcome, TerminalError
+from tg_bridge.prompts import (
+    build_screen,
+    close_prompts,
+    encode_launch,
+    input_box_visible,
+    post_prompt,
+)
 from tg_bridge.richtext import RichText, monospace, pack_messages, plain
 from tg_bridge.routing import newest_session
 from tg_bridge.state import PendingText, Session
@@ -13,7 +19,7 @@ from tg_bridge.state import PendingText, Session
 PENDING_PROMPTS_LIMIT = 20
 
 ADOPTED_WARNING = (
-    "Сессия найдена в Herdr, но мосту о себе не сообщала. "
+    "Сессия найдена в Rex, но мосту о себе не сообщала. "
     "Если ответа не будет — перезапусти её"
 )
 
@@ -40,7 +46,7 @@ async def _attempt(ctx: BridgeContext, *, cwd: Path, text: str) -> _Attempt:
         adopted = session is not None
     if session is None:
         return _Attempt(outcome=PromptOutcome.MISSING, session=None, agent=None, adopted=False)
-    # Состояние нужно только для реакции: список Herdr может отстать от свежей панели,
+    # Состояние нужно только для реакции: список Rex может отстать от свежей панели,
     # поэтому о пропаже панели судим по ответу prompt.
     outcome = await ctx.terminal.prompt(pane_id=session.pane_id, text=text)
     if outcome is PromptOutcome.MISSING:
@@ -59,16 +65,18 @@ async def deliver_text(
 
 async def deliver_prompt(
     ctx: BridgeContext, *, cwd: Path, text: str, message_id: int | None, keep_if_missing: bool
-) -> None:
-    """`keep_if_missing=False` — для команд Claude Code: без сессии их не откладываем."""
+) -> Session | None:
+    """`keep_if_missing=False` — для команд Claude Code: без сессии их не откладываем.
+
+    Возвращает сессию, которая приняла текст; None — текст в панель не попал."""
     project = await ctx.ensure_topic(cwd=cwd)
     try:
         attempt = await _attempt(ctx, cwd=cwd, text=text)
-    except HerdrError as error:
+    except TerminalError as error:
         await reply_in_topic(
             ctx, cwd=cwd, rich=plain(f"Не удалось передать сообщение: {error}"), message_id=message_id
         )
-        return
+        return None
 
     session = attempt.session
     match attempt.outcome:
@@ -86,7 +94,7 @@ async def deliver_prompt(
                 message_id=message_id,
                 keyboard=launch_keyboard(thread_id=project.thread_id),
             )
-            return
+            return None
         case PromptOutcome.BLOCKED:
             assert session is not None
             await reply_in_topic(ctx, cwd=cwd, rich=plain("Панель ждёт ответа"), message_id=message_id)
@@ -100,6 +108,7 @@ async def deliver_prompt(
                 await ctx.messenger.set_reaction(message_id=message_id, emoji=emoji)
     if attempt.adopted:
         await reply_in_topic(ctx, cwd=cwd, rich=plain(ADOPTED_WARNING), message_id=message_id)
+    return session if attempt.outcome is PromptOutcome.ACCEPTED else None
 
 
 def _no_session_text(ctx: BridgeContext, *, cwd: Path) -> str:
@@ -125,11 +134,11 @@ async def deliver_pending(ctx: BridgeContext, *, cwd: Path) -> None:
         )
     retry = launch_keyboard(thread_id=project.thread_id, text="Повторить")
     while pending:
-        # Список могут почистить, пока ждём Herdr: убираем именно отправленный текст.
+        # Список могут почистить, пока ждём Rex: убираем именно отправленный текст.
         item = pending[0]
         try:
             attempt = await _attempt(ctx, cwd=cwd, text=item.text)
-        except HerdrError as error:
+        except TerminalError as error:
             await ctx.send_to_project(
                 cwd=cwd, rich=plain(f"Не удалось передать сообщение: {error}"), keyboard=retry
             )
@@ -227,11 +236,35 @@ async def send_screen(
     return True
 
 
-async def post_screen(ctx: BridgeContext, *, session: Session) -> bool:
+async def post_screen(
+    ctx: BridgeContext, *, session: Session, kind: Literal["screen", "command"] = "screen"
+) -> bool:
     """Экран панели с клавиатурой, чтобы ответить на её диалог. False — панели нет."""
     screen = await ctx.terminal.read_screen(pane_id=session.pane_id)
     if screen is None:
         return False
     if screen.strip():
-        await post_prompt(ctx, session, build_screen(pane_id=session.pane_id, screen=screen))
+        await post_prompt(
+            ctx, session, build_screen(pane_id=session.pane_id, screen=screen, kind=kind)
+        )
+    return True
+
+
+async def post_command_screen(
+    ctx: BridgeContext, *, session: Session, only_dialog: bool
+) -> bool:
+    """Экран после слэш-команды. Диалог или панель команды (`/model`, `/usage`) терминал
+    ожиданием ответа не считает, поэтому сам мост о них не узнает. False — панели нет.
+
+    `only_dialog` — прислать экран, только если команда открыла диалог или панель: команда,
+    которая выполнилась сразу, оставляет на экране поле ввода."""
+    screen = await ctx.terminal.read_screen(pane_id=session.pane_id)
+    if screen is None:
+        return False
+    # Клавиатура под прежним экраном команды нажимала бы клавиши уже в новой панели.
+    await close_prompts(ctx, pane_id=session.pane_id, kind="command")
+    if screen.strip() and not (only_dialog and input_box_visible(screen)):
+        await post_prompt(
+            ctx, session, build_screen(pane_id=session.pane_id, screen=screen, kind="command")
+        )
     return True

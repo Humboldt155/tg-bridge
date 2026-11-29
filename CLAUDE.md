@@ -1,6 +1,6 @@
-# tg-bridge — мост между темами Telegram и сессиями Claude Code в Herdr
+# tg-bridge — мост между темами Telegram и сессиями Claude Code в Rex
 
-Это служба на VPS без модели внутри. Одна тема группы Telegram — один проект. Сообщение из темы мост печатает в панель Herdr с Claude Code, а ответы, вопросы и файлы возвращает в ту же тему. Подробности, установка и команды бота — в `README.md`.
+Это служба на VPS без модели внутри. Одна тема группы Telegram — один проект. Сообщение из темы мост вставляет в панель Rex с Claude Code, а ответы, вопросы и файлы возвращает в ту же тему. Подробности, установка и команды бота — в `README.md`.
 
 ## Что где лежит
 
@@ -11,14 +11,14 @@
 | `src/tg_bridge/inbound.py` | Входящие сообщения и кнопки из Telegram |
 | `src/tg_bridge/outbound.py` | События хуков и отправка ответов в темы |
 | `src/tg_bridge/delivery.py` | Доставка текста в панель, отложенные сообщения, запуск по кнопке |
-| `src/tg_bridge/watcher.py` | Наблюдатель: сверяет панели Herdr с состоянием моста, чистит просроченные тексты |
+| `src/tg_bridge/watcher.py` | Наблюдатель: сверяет панели Rex с состоянием моста, чистит просроченные тексты |
 | `src/tg_bridge/dispatcher.py` | Очереди заданий по проектам |
 | `src/tg_bridge/routing.py` | Правила: пересылать ответ или молчать, откуда пришёл ход, имена тем |
 | `src/tg_bridge/prompts.py` | Вопросы и разрешения с кнопками, разбор нажатий |
 | `src/tg_bridge/attachments.py` | Вложения из Telegram и очистка папки `inbox` |
 | `src/tg_bridge/richtext.py` | Markdown в сообщения Telegram, смещения в единицах UTF-16 |
 | `src/tg_bridge/telegram_api.py` | Клиент Bot API |
-| `src/tg_bridge/herdr.py` | Вызовы команды `herdr` |
+| `src/tg_bridge/rex.py` | Вызовы команды `rex`: список панелей, вставка текста, клавиши, экран, новая сессия |
 | `src/tg_bridge/socket_server.py` | Unix-сокет для хуков и `tg-send` |
 | `src/tg_bridge/events.py`, `ports.py`, `state.py`, `context.py` | События, интерфейсы, состояние и общий контекст |
 | `bin/` | `tg-bridge-hook` (хук Claude Code), `tg-send` (файл из сессии в тему), `install-hooks` |
@@ -59,4 +59,4 @@ journalctl --user -u tg-bridge -f        # журнал
 
 ## Осторожно с рабочими сессиями
 
-Живые сессии Claude Code и Herdr на этой VPS рабочие. Ничего не отправляйте в их панели. Хуки в `~/.claude/settings.json` без просьбы пользователя не меняйте.
+Живые сессии Claude Code в Rex на этой VPS рабочие. Ничего не отправляйте в их панели. Хуки в `~/.claude/settings.json` без просьбы пользователя не меняйте.

@@ -5,8 +5,7 @@ from pathlib import Path
 
 from tg_bridge.context import BridgeContext
 from tg_bridge.events import HookEvent, SendFileRequest
-from tg_bridge.herdr import HerdrError
-from tg_bridge.ports import TopicMissing
+from tg_bridge.ports import TerminalError, TopicMissing
 from tg_bridge.prompts import (
     PROMPT_TOOLS,
     build_stored,
@@ -116,16 +115,17 @@ async def _on_session_start(ctx: BridgeContext, *, session: Session, event: Hook
         session.cwd = event.cwd
     session.open_turns = 0
     project = await ctx.ensure_topic(cwd=session.cwd)
-    # Вкладку кнопки «Запустить» открываем там, где пользователь держит этот проект.
-    # Это необязательно: сбой Herdr не должен мешать регистрации сессии.
+    # Имя сессии Rex нужно для подписи ответов, сессия Rex — для кнопки «Запустить».
+    # Это необязательно: сбой Rex не должен мешать регистрации сессии.
     try:
         agents = await ctx.terminal.list_agents()
-    except HerdrError as error:
+    except TerminalError as error:
         logger.warning("Не удалось обновить workspace проекта %s: %s", session.cwd, error)
         return
     agent = next((agent for agent in agents if agent.pane_id == event.pane_id), None)
     if agent is not None:
         project.workspace_id = agent.workspace_id
+        session.label = agent.label or None
 
 
 async def _on_user_prompt(ctx: BridgeContext, *, session: Session, event: HookEvent) -> None:

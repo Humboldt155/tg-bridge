@@ -1,7 +1,7 @@
 [project]
 name = "tg-bridge"
 version = "0.1.0"
-description = "Мост между темами Telegram и сессиями Claude Code в Herdr"
+description = "Мост между темами Telegram и сессиями Claude Code в Rex"
 requires-python = ">=3.13"
 dependencies = [
     "httpx",
