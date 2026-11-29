@@ -38,7 +38,7 @@ from tg_bridge.prompts import (
     post_prompt,
     refresh_screen,
 )
-from tg_bridge.richtext import RichText, pack_messages, plain
+from tg_bridge.richtext import RichText, plain
 from tg_bridge.routing import newest_session, topic_name, with_note
 from tg_bridge.state import Project, Session
 
@@ -400,13 +400,6 @@ async def _attachment_text(ctx: BridgeContext, *, message: IncomingMessage, cwd:
             raise _AttachmentError(f"Не удалось расшифровать: {str(error)[:1000]}") from error
         if not transcript:
             raise _AttachmentError("Не удалось расшифровать: пустой результат")
-        for part in pack_messages([plain(f"🎤 {transcript}")]):
-            await ctx.messenger.send_text(
-                thread_id=message.thread_id,
-                rich=part,
-                silent=True,
-                reply_to=message.message_id,
-            )
         return transcript
     if message.photo_file_id:
         original = attachment_path(

@@ -1481,7 +1481,7 @@ def live_session(ctx: BridgeContext, terminal: FakeTerminal, project_cwd: Path) 
 
 
 @pytest.mark.usefixtures("live_session")
-async def test_voice_is_transcribed_echoed_and_delivered(
+async def test_voice_is_transcribed_and_delivered_without_echo(
     ctx: BridgeContext,
     settings: Settings,
     messenger: FakeMessenger,
@@ -1495,8 +1495,8 @@ async def test_voice_is_transcribed_echoed_and_delivered(
     assert file_id == "v1"
     assert dest.parent == settings.inbox_dir
     assert dest.suffix == ".oga"
-    [echo] = messenger.texts
-    assert (echo.rich.text, echo.silent, echo.reply_to) == ("🎤 сделай тесты", True, 50)
+    # Расшифровку в тему не шлём: о приёме говорит реакция.
+    assert messenger.texts == []
     assert terminal.prompts == [("p1", with_note("сделай тесты"))]
     assert messenger.reactions == [(50, "👀")]
 
