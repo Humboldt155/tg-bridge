@@ -13,7 +13,7 @@ from tg_bridge.prompts import (
     post_prompt,
 )
 from tg_bridge.richtext import RichText, monospace, pack_messages, plain
-from tg_bridge.routing import newest_session
+from tg_bridge.topics import pending_key, session_for_topic
 from tg_bridge.state import PendingText, Session
 
 PENDING_PROMPTS_LIMIT = 20
@@ -36,13 +36,13 @@ class _Attempt(BaseModel):
     adopted: bool
 
 
-async def _attempt(ctx: BridgeContext, *, cwd: Path, text: str) -> _Attempt:
+async def _attempt(ctx: BridgeContext, *, cwd: Path, topic_number: int, text: str) -> _Attempt:
     """Одна попытка передать текст; ответы в тему — на совести вызывающего."""
     agents = {agent.pane_id: agent for agent in await ctx.terminal.list_agents()}
-    session = newest_session(ctx.state.sessions.values(), cwd=cwd)
+    session = session_for_topic(ctx.state, cwd=cwd, topic_number=topic_number)
     adopted = False
     if session is None:
-        session = adopt_live_agent(ctx, cwd=cwd, agents=agents)
+        session = adopt_live_agent(ctx, cwd=cwd, topic_number=topic_number, agents=agents)
         adopted = session is not None
     if session is None:
         return _Attempt(outcome=PromptOutcome.MISSING, session=None, agent=None, adopted=False)
@@ -50,31 +50,48 @@ async def _attempt(ctx: BridgeContext, *, cwd: Path, text: str) -> _Attempt:
     # поэтому о пропаже панели судим по ответу prompt.
     outcome = await ctx.terminal.prompt(pane_id=session.pane_id, text=text)
     if outcome is PromptOutcome.MISSING:
-        ctx.state.sessions.pop(session.pane_id, None)
+        ctx.forget_session(pane_id=session.pane_id)
     return _Attempt(
         outcome=outcome, session=session, agent=agents.get(session.pane_id), adopted=adopted
     )
 
 
 async def deliver_text(
-    ctx: BridgeContext, *, cwd: Path, text: str, message_id: int | None
+    ctx: BridgeContext, *, cwd: Path, topic_number: int, text: str, message_id: int | None
 ) -> None:
-    """Передаёт готовый текст в новейшую сессию проекта и ждёт его в UserPromptSubmit."""
-    await deliver_prompt(ctx, cwd=cwd, text=text, message_id=message_id, keep_if_missing=True)
+    """Передаёт готовый текст в сессию темы и ждёт его в UserPromptSubmit."""
+    await deliver_prompt(
+        ctx,
+        cwd=cwd,
+        topic_number=topic_number,
+        text=text,
+        message_id=message_id,
+        keep_if_missing=True,
+    )
 
 
 async def deliver_prompt(
-    ctx: BridgeContext, *, cwd: Path, text: str, message_id: int | None, keep_if_missing: bool
+    ctx: BridgeContext,
+    *,
+    cwd: Path,
+    topic_number: int,
+    text: str,
+    message_id: int | None,
+    keep_if_missing: bool,
 ) -> Session | None:
     """`keep_if_missing=False` — для команд Claude Code: без сессии их не откладываем.
 
     Возвращает сессию, которая приняла текст; None — текст в панель не попал."""
-    project = await ctx.ensure_topic(cwd=cwd)
+    thread_id = await ctx.ensure_topic(cwd=cwd, topic_number=topic_number)
     try:
-        attempt = await _attempt(ctx, cwd=cwd, text=text)
+        attempt = await _attempt(ctx, cwd=cwd, topic_number=topic_number, text=text)
     except TerminalError as error:
         await reply_in_topic(
-            ctx, cwd=cwd, rich=plain(f"Не удалось передать сообщение: {error}"), message_id=message_id
+            ctx,
+            cwd=cwd,
+            topic_number=topic_number,
+            rich=plain(f"Не удалось передать сообщение: {error}"),
+            message_id=message_id,
         )
         return None
 
@@ -84,20 +101,27 @@ async def deliver_prompt(
             # Команды Claude Code (/clear, /model) относятся к той сессии, которой уже нет:
             # кнопка «Запустить» досылает только обычные тексты.
             if keep_if_missing:
-                ctx.state.pending_launch.setdefault(str(cwd), []).append(
-                    PendingText(text=text, created_at=ctx.now())
-                )
+                ctx.state.pending_launch.setdefault(
+                    pending_key(cwd=cwd, topic_number=topic_number), []
+                ).append(PendingText(text=text, created_at=ctx.now()))
             await reply_in_topic(
                 ctx,
                 cwd=cwd,
-                rich=plain(_no_session_text(ctx, cwd=cwd)),
+                topic_number=topic_number,
+                rich=plain(_no_session_text(ctx, cwd=cwd, topic_number=topic_number)),
                 message_id=message_id,
-                keyboard=launch_keyboard(thread_id=project.thread_id),
+                keyboard=launch_keyboard(thread_id=thread_id),
             )
             return None
         case PromptOutcome.BLOCKED:
             assert session is not None
-            await reply_in_topic(ctx, cwd=cwd, rich=plain("Панель ждёт ответа"), message_id=message_id)
+            await reply_in_topic(
+                ctx,
+                cwd=cwd,
+                topic_number=topic_number,
+                rich=plain("Панель ждёт ответа"),
+                message_id=message_id,
+            )
             await post_screen(ctx, session=session)
         case PromptOutcome.ACCEPTED:
             assert session is not None
@@ -106,42 +130,51 @@ async def deliver_prompt(
                 agent = attempt.agent
                 emoji = "✍" if agent is not None and agent.status == "working" else "👀"
                 await ctx.messenger.set_reaction(message_id=message_id, emoji=emoji)
+            if keep_if_missing:
+                # Обычный текст начинает ход: «печатает…» видно сразу, до первого прохода наблюдателя.
+                await ctx.messenger.send_typing(thread_id=thread_id)
     if attempt.adopted:
-        await reply_in_topic(ctx, cwd=cwd, rich=plain(ADOPTED_WARNING), message_id=message_id)
+        await reply_in_topic(
+            ctx,
+            cwd=cwd,
+            topic_number=topic_number,
+            rich=plain(ADOPTED_WARNING),
+            message_id=message_id,
+        )
     return session if attempt.outcome is PromptOutcome.ACCEPTED else None
 
 
-def _no_session_text(ctx: BridgeContext, *, cwd: Path) -> str:
+def _no_session_text(ctx: BridgeContext, *, cwd: Path, topic_number: int) -> str:
     now = ctx.now()
-    waiting = sum(
-        not item.expired(now=now) for item in ctx.state.pending_launch.get(str(cwd), [])
-    )
+    key = pending_key(cwd=cwd, topic_number=topic_number)
+    waiting = sum(not item.expired(now=now) for item in ctx.state.pending_launch.get(key, []))
     return f"Сессии нет. Ждёт отправки: {waiting}" if waiting else "Сессии нет"
 
 
-async def deliver_pending(ctx: BridgeContext, *, cwd: Path) -> None:
-    """Досылает отложенные тексты по порядку. Текст уходит из списка только после ACCEPTED:
-    при первой неудаче доставка останавливается, остаток ждёт кнопки «Повторить».
+async def deliver_pending(ctx: BridgeContext, *, cwd: Path, topic_number: int) -> None:
+    """Досылает отложенные тексты темы по порядку. Текст уходит из списка только после
+    ACCEPTED: при первой неудаче доставка останавливается, остаток ждёт кнопки «Повторить».
     Устаревшие тексты не отправляются."""
-    project = await ctx.ensure_topic(cwd=cwd)
-    pending = ctx.state.pending_launch.get(str(cwd), [])
+    thread_id = await ctx.ensure_topic(cwd=cwd, topic_number=topic_number)
+    key = pending_key(cwd=cwd, topic_number=topic_number)
+    pending = ctx.state.pending_launch.get(key, [])
     now = ctx.now()
+
+    async def notify(rich: RichText, *, keyboard: Keyboard | None = None) -> None:
+        await ctx.send_to_topic(cwd=cwd, topic_number=topic_number, rich=rich, keyboard=keyboard)
+
     expired = [item for item in pending if item.expired(now=now)]
     if expired:
         pending[:] = [item for item in pending if not item.expired(now=now)]
-        await ctx.send_to_project(
-            cwd=cwd, rich=plain(f"Устаревших сообщений не отправлено: {len(expired)}")
-        )
-    retry = launch_keyboard(thread_id=project.thread_id, text="Повторить")
+        await notify(plain(f"Устаревших сообщений не отправлено: {len(expired)}"))
+    retry = launch_keyboard(thread_id=thread_id, text="Повторить")
     while pending:
         # Список могут почистить, пока ждём Rex: убираем именно отправленный текст.
         item = pending[0]
         try:
-            attempt = await _attempt(ctx, cwd=cwd, text=item.text)
+            attempt = await _attempt(ctx, cwd=cwd, topic_number=topic_number, text=item.text)
         except TerminalError as error:
-            await ctx.send_to_project(
-                cwd=cwd, rich=plain(f"Не удалось передать сообщение: {error}"), keyboard=retry
-            )
+            await notify(plain(f"Не удалось передать сообщение: {error}"), keyboard=retry)
             return
         session = attempt.session
         match attempt.outcome:
@@ -151,22 +184,19 @@ async def deliver_pending(ctx: BridgeContext, *, cwd: Path) -> None:
                     pending.remove(item)
                 mark_led_by_telegram(session=session, text=item.text)
                 if attempt.adopted:
-                    await ctx.send_to_project(cwd=cwd, rich=plain(ADOPTED_WARNING))
+                    await notify(plain(ADOPTED_WARNING))
             case PromptOutcome.BLOCKED:
                 assert session is not None
-                await ctx.send_to_project(
-                    cwd=cwd, rich=plain("Панель ждёт ответа"), keyboard=retry
-                )
+                await notify(plain("Панель ждёт ответа"), keyboard=retry)
                 await post_screen(ctx, session=session)
                 return
             case PromptOutcome.MISSING:
-                await ctx.send_to_project(
-                    cwd=cwd,
-                    rich=plain(_no_session_text(ctx, cwd=cwd)),
-                    keyboard=launch_keyboard(thread_id=project.thread_id),
+                await notify(
+                    plain(_no_session_text(ctx, cwd=cwd, topic_number=topic_number)),
+                    keyboard=launch_keyboard(thread_id=thread_id),
                 )
                 return
-    ctx.state.pending_launch.pop(str(cwd), None)
+    ctx.state.pending_launch.pop(key, None)
 
 
 def mark_led_by_telegram(*, session: Session, text: str | None) -> None:
@@ -187,9 +217,10 @@ def mark_led_by_telegram(*, session: Session, text: str | None) -> None:
 
 
 def adopt_live_agent(
-    ctx: BridgeContext, *, cwd: Path, agents: dict[str, AgentInfo]
+    ctx: BridgeContext, *, cwd: Path, topic_number: int, agents: dict[str, AgentInfo]
 ) -> Session | None:
     """Живой агент проекта, о котором мост не знает, — чтобы не открыть вторую сессию рядом.
+    Он становится сессией той темы, где его искали.
 
     Хук сессии с --channels молчит, поэтому такой агент всегда «неизвестен»: проекты из
     no_adopt_cwds не подхватываем, иначе текст темы напечатался бы в чужую сессию.
@@ -198,7 +229,13 @@ def adopt_live_agent(
         return None
     for agent in agents.values():
         if agent.cwd == cwd and agent.pane_id not in ctx.state.sessions:
-            session = Session(pane_id=agent.pane_id, session_id="", cwd=cwd, started_at=ctx.now())
+            session = Session(
+                pane_id=agent.pane_id,
+                session_id="",
+                cwd=cwd,
+                started_at=ctx.now(),
+                topic_number=topic_number,
+            )
             ctx.state.sessions[agent.pane_id] = session
             return session
     return None
@@ -208,22 +245,23 @@ async def reply_in_topic(
     ctx: BridgeContext,
     *,
     cwd: Path,
+    topic_number: int,
     rich: RichText,
     message_id: int | None,
     keyboard: Keyboard | None = None,
 ) -> None:
     if message_id is None:
-        await ctx.send_to_project(cwd=cwd, rich=rich, keyboard=keyboard)
+        await ctx.send_to_topic(cwd=cwd, topic_number=topic_number, rich=rich, keyboard=keyboard)
         return
     # Пользователь только что написал в эту тему, значит, она есть: TopicMissing не ждём.
-    project = await ctx.ensure_topic(cwd=cwd)
+    thread_id = await ctx.ensure_topic(cwd=cwd, topic_number=topic_number)
     await ctx.messenger.send_text(
-        thread_id=project.thread_id, rich=rich, keyboard=keyboard, reply_to=message_id
+        thread_id=thread_id, rich=rich, keyboard=keyboard, reply_to=message_id
     )
 
 
 async def send_screen(
-    ctx: BridgeContext, *, cwd: Path, pane_id: str, message_id: int | None
+    ctx: BridgeContext, *, cwd: Path, topic_number: int, pane_id: str, message_id: int | None
 ) -> bool:
     """False — панели нет. Пустой экран не отправляем: Telegram не примет пустое сообщение."""
     screen = await ctx.terminal.read_screen(pane_id=pane_id)
@@ -232,7 +270,9 @@ async def send_screen(
     if screen.strip():
         # Широкая панель даёт больше 4096 единиц UTF-16: режем на несколько сообщений.
         for part in pack_messages([monospace(screen)]):
-            await reply_in_topic(ctx, cwd=cwd, rich=part, message_id=message_id)
+            await reply_in_topic(
+                ctx, cwd=cwd, topic_number=topic_number, rich=part, message_id=message_id
+            )
     return True
 
 

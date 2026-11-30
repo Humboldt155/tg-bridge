@@ -39,8 +39,16 @@ from tg_bridge.prompts import (
     refresh_screen,
 )
 from tg_bridge.richtext import RichText, plain
-from tg_bridge.routing import newest_session, topic_name, with_note
-from tg_bridge.state import Project, Session
+from tg_bridge.routing import topic_name, with_note
+from tg_bridge.topics import (
+    MAIN_TOPIC,
+    TopicRef,
+    find_topic,
+    rename_topic,
+    session_for_topic,
+    topic_title,
+)
+from tg_bridge.state import Session, TopicMemory
 
 # Команда — только первый токен вида `/имя` или `/имя@бот`: путь `/home/u/x` — обычный текст.
 # Двоеточие и точка — для команд плагинов Claude Code: `/superpowers:brainstorming`.
@@ -187,12 +195,15 @@ def _is_stale(ctx: BridgeContext, *, message: IncomingMessage) -> bool:
 async def status_summary(ctx: BridgeContext) -> RichText:
     lines: list[str] = []
     for agent in await ctx.terminal.list_agents():
-        project = ctx.state.projects.get(str(agent.cwd))
-        name = (
-            project.name
-            if project is not None
-            else topic_name(cwd=agent.cwd, workspace_root=ctx.settings.workspace_root)
-        )
+        session = ctx.state.sessions.get(agent.pane_id)
+        # Известная сессия может жить в подпапке проекта: тему берём по её cwd, а не агента.
+        cwd = session.cwd if session is not None else agent.cwd
+        project = ctx.state.projects.get(str(cwd))
+        if project is None:
+            name = topic_name(cwd=agent.cwd, workspace_root=ctx.settings.workspace_root)
+        else:
+            topic_number = session.topic_number if session is not None else MAIN_TOPIC
+            name = topic_title(project, topic_number=topic_number)
         line = f"{name} — {_STATUS_NAMES[agent.status]} — {agent.title}"
         if agent.pane_id not in ctx.state.sessions:
             line += " (без моста)"
@@ -258,24 +269,17 @@ async def _send_to_thread(ctx: BridgeContext, *, thread_id: int | None, rich: Ri
     await ctx.messenger.send_text(thread_id=thread_id, rich=rich)
 
 
-def _project_by_thread(ctx: BridgeContext, *, thread_id: int) -> Project | None:
-    return next(
-        (project for project in ctx.state.projects.values() if project.thread_id == thread_id),
-        None,
-    )
-
-
 def _on_topic_renamed(ctx: BridgeContext, *, renamed: TopicRenamed) -> None:
     # Имя нужно, чтобы пересоздать удалённую тему, подписать сессию Rex и файл ответа.
-    project = _project_by_thread(ctx, thread_id=renamed.thread_id)
-    if project is not None:
-        project.name = renamed.name
+    ref = find_topic(ctx.state, thread_id=renamed.thread_id)
+    if ref is not None:
+        rename_topic(ref.project, topic_number=ref.topic_number, name=renamed.name)
 
 
 async def _on_project_topic(ctx: BridgeContext, *, message: IncomingMessage, text: str) -> None:
     assert message.thread_id is not None
-    project = _project_by_thread(ctx, thread_id=message.thread_id)
-    if project is None:
+    ref = find_topic(ctx.state, thread_id=message.thread_id)
+    if ref is None:
         await ctx.messenger.send_text(
             thread_id=message.thread_id,
             rich=plain("Тема не привязана к проекту"),
@@ -283,31 +287,41 @@ async def _on_project_topic(ctx: BridgeContext, *, message: IncomingMessage, tex
         )
         return
 
-    cwd = project.cwd
+    cwd = ref.project.cwd
+    topic_number = ref.topic_number
     command = _command_name(text)
     if command is None:
-        await _deliver_plain_text(ctx, cwd=cwd, text=text, message_id=message.message_id)
+        await _deliver_plain_text(ctx, ref=ref, text=text, message_id=message.message_id)
         return
 
     args = text.split()[1:]
     match command:
         case "/screen":
-            await _pane_command(ctx, project=project, message_id=message.message_id, keys=None)
+            await _pane_command(ctx, ref=ref, message_id=message.message_id, keys=None)
         case "/esc":
-            await _pane_command(ctx, project=project, message_id=message.message_id, keys=["escape"])
+            await _pane_command(ctx, ref=ref, message_id=message.message_id, keys=["escape"])
         case "/restart":
-            await _restart(ctx, project=project, message_id=message.message_id)
+            await _restart(ctx, ref=ref, message_id=message.message_id)
         case "/keys":
             keys = [key.lower() for key in args]
             if keys:
-                await _pane_command(ctx, project=project, message_id=message.message_id, keys=keys)
+                await _pane_command(ctx, ref=ref, message_id=message.message_id, keys=keys)
             else:
                 await reply_in_topic(
-                    ctx, cwd=cwd, rich=plain(KEYS_FORMAT), message_id=message.message_id
+                    ctx,
+                    cwd=cwd,
+                    topic_number=topic_number,
+                    rich=plain(KEYS_FORMAT),
+                    message_id=message.message_id,
                 )
         case _:
             session = await deliver_prompt(
-                ctx, cwd=cwd, text=text, message_id=message.message_id, keep_if_missing=False
+                ctx,
+                cwd=cwd,
+                topic_number=topic_number,
+                text=text,
+                message_id=message.message_id,
+                keep_if_missing=False,
             )
             if session is not None:
                 # Пауза нужна, чтобы Claude Code успел выполнить команду и нарисовать диалог.
@@ -316,17 +330,18 @@ async def _on_project_topic(ctx: BridgeContext, *, message: IncomingMessage, tex
 
 
 async def _deliver_plain_text(
-    ctx: BridgeContext, *, cwd: Path, text: str, message_id: int
+    ctx: BridgeContext, *, ref: TopicRef, text: str, message_id: int
 ) -> None:
     """Обычный текст темы: свой вариант при открытом вопросе, иначе ход в панель."""
-    newest = newest_session(ctx.state.sessions.values(), cwd=cwd)
+    cwd = ref.project.cwd
+    newest = session_for_topic(ctx.state, cwd=cwd, topic_number=ref.topic_number)
     option_count = custom_option_count(newest.open_question) if newest else None
     if newest is not None and option_count is not None and await _is_blocked(
         ctx, pane_id=newest.pane_id
     ):
         await _custom_option(
             ctx,
-            cwd=cwd,
+            ref=ref,
             session=newest,
             option_count=option_count,
             text=text,
@@ -336,7 +351,13 @@ async def _deliver_plain_text(
     if newest is not None and option_count is not None:
         # Вопрос закрыли на Mac без хука (Esc): текст — обычный ход, а не свой вариант.
         await close_question(ctx, session=newest)
-    await deliver_text(ctx, cwd=cwd, text=with_note(text), message_id=message_id)
+    await deliver_text(
+        ctx,
+        cwd=cwd,
+        topic_number=ref.topic_number,
+        text=with_note(text),
+        message_id=message_id,
+    )
 
 
 class _AttachmentError(Exception):
@@ -351,8 +372,8 @@ async def _on_attachment(ctx: BridgeContext, *, message: IncomingMessage) -> Non
     if message.thread_id is None:
         await _send_to_thread(ctx, thread_id=None, rich=plain("Команды: /away, /back, /status"))
         return
-    project = _project_by_thread(ctx, thread_id=message.thread_id)
-    if project is None:
+    ref = find_topic(ctx.state, thread_id=message.thread_id)
+    if ref is None:
         await ctx.messenger.send_text(
             thread_id=message.thread_id,
             rich=plain("Тема не привязана к проекту"),
@@ -362,18 +383,26 @@ async def _on_attachment(ctx: BridgeContext, *, message: IncomingMessage) -> Non
     if message.unsupported:
         # Анимация приходит вместе с document: проверяем до скачивания.
         await reply_in_topic(
-            ctx, cwd=project.cwd, rich=plain(UNSUPPORTED_ATTACHMENT), message_id=message.message_id
+            ctx,
+            cwd=ref.project.cwd,
+            topic_number=ref.topic_number,
+            rich=plain(UNSUPPORTED_ATTACHMENT),
+            message_id=message.message_id,
         )
         return
     try:
-        text = await _attachment_text(ctx, message=message, cwd=project.cwd)
+        text = await _attachment_text(ctx, message=message, cwd=ref.project.cwd)
     except _AttachmentError as error:
         await reply_in_topic(
-            ctx, cwd=project.cwd, rich=plain(str(error)), message_id=message.message_id
+            ctx,
+            cwd=ref.project.cwd,
+            topic_number=ref.topic_number,
+            rich=plain(str(error)),
+            message_id=message.message_id,
         )
         return
     # Текст вложения — не команда, даже если расшифровка или подпись начинается с «/».
-    await _deliver_plain_text(ctx, cwd=project.cwd, text=text, message_id=message.message_id)
+    await _deliver_plain_text(ctx, ref=ref, text=text, message_id=message.message_id)
 
 
 async def _download(ctx: BridgeContext, *, file_id: str, dest: Path) -> None:
@@ -434,7 +463,7 @@ async def _is_blocked(ctx: BridgeContext, *, pane_id: str) -> bool:
 async def _custom_option(
     ctx: BridgeContext,
     *,
-    cwd: Path,
+    ref: TopicRef,
     session: Session,
     option_count: int,
     text: str,
@@ -459,40 +488,62 @@ async def _custom_option(
         await close_question(ctx, session=session)
         await ctx.messenger.set_reaction(message_id=message_id, emoji="👀")
     else:
-        await reply_in_topic(ctx, cwd=cwd, rich=plain("Сессии нет"), message_id=message_id)
+        await reply_in_topic(
+            ctx,
+            cwd=ref.project.cwd,
+            topic_number=ref.topic_number,
+            rich=plain("Сессии нет"),
+            message_id=message_id,
+        )
 
 
 async def _pane_command(
-    ctx: BridgeContext, *, project: Project, message_id: int, keys: list[str] | None
+    ctx: BridgeContext, *, ref: TopicRef, message_id: int, keys: list[str] | None
 ) -> None:
     """`keys=None` — снимок экрана, иначе нажать клавиши."""
-    session = newest_session(ctx.state.sessions.values(), cwd=project.cwd)
+    cwd = ref.project.cwd
+    topic_number = ref.topic_number
+    session = session_for_topic(ctx.state, cwd=cwd, topic_number=topic_number)
     if session is None:
         found = False
     elif keys is None:
         found = await send_screen(
-            ctx, cwd=project.cwd, pane_id=session.pane_id, message_id=message_id
+            ctx,
+            cwd=cwd,
+            topic_number=topic_number,
+            pane_id=session.pane_id,
+            message_id=message_id,
         )
     else:
         found = await ctx.terminal.send_keys(pane_id=session.pane_id, keys=keys)
     if not found:
-        await reply_in_topic(ctx, cwd=project.cwd, rich=plain("Сессии нет"), message_id=message_id)
+        await reply_in_topic(
+            ctx,
+            cwd=cwd,
+            topic_number=topic_number,
+            rich=plain("Сессии нет"),
+            message_id=message_id,
+        )
 
 
-async def _restart(ctx: BridgeContext, *, project: Project, message_id: int) -> None:
-    """Выходит из Claude и запускает его в той же панели с `--continue`: беседа та же,
+async def _restart(ctx: BridgeContext, *, ref: TopicRef, message_id: int) -> None:
+    """Выходит из Claude и запускает его в той же панели с той же беседой,
     а настройки, хуки, серверы MCP и CLAUDE.md читаются заново."""
-    cwd = project.cwd
-    session = newest_session(ctx.state.sessions.values(), cwd=cwd)
+    # Отвечаем в тему сообщения, а не через сессию: пока перезапуск ждёт, SessionEnd
+    # этой панели стоит в очереди проекта и потом уберёт сессию из состояния.
+    cwd = ref.project.cwd
+    topic_number = ref.topic_number
+    session = session_for_topic(ctx.state, cwd=cwd, topic_number=topic_number)
     agents = {agent.pane_id: agent for agent in await ctx.terminal.list_agents()}
     agent = agents.get(session.pane_id) if session is not None else None
     if session is None or agent is None:
-        await _reply_no_session(ctx, project=project, message_id=message_id)
+        await _reply_no_session(ctx, ref=ref, message_id=message_id)
         return
     pane_id = session.pane_id
+    conversation = session.session_id or _remembered_session_id(ref, pane_id=pane_id)
     # /exit посреди хода встал бы в очередь Claude, и ждать пришлось бы неизвестно сколько.
     if agent.status == "working":
-        await reply_in_topic(ctx, cwd=cwd, rich=plain(CLAUDE_BUSY), message_id=message_id)
+        await reply_in_topic(ctx, cwd=cwd, topic_number=topic_number, rich=plain(CLAUDE_BUSY), message_id=message_id)
         return
     outcome = (
         PromptOutcome.BLOCKED
@@ -501,11 +552,11 @@ async def _restart(ctx: BridgeContext, *, project: Project, message_id: int) -> 
     )
     match outcome:
         case PromptOutcome.MISSING:
-            await _reply_no_session(ctx, project=project, message_id=message_id)
+            await _reply_no_session(ctx, ref=ref, message_id=message_id)
             return
         case PromptOutcome.BLOCKED:
             await reply_in_topic(
-                ctx, cwd=cwd, rich=plain(PANE_WAITS_FOR_ANSWER), message_id=message_id
+                ctx, cwd=cwd, topic_number=topic_number, rich=plain(PANE_WAITS_FOR_ANSWER), message_id=message_id
             )
             await post_screen(ctx, session=session)
             return
@@ -513,28 +564,53 @@ async def _restart(ctx: BridgeContext, *, project: Project, message_id: int) -> 
 
     exited = await _wait_for_shell(ctx, pane_id=pane_id)
     if exited is None:
-        await _reply_no_session(ctx, project=project, message_id=message_id)
+        await _reply_no_session(ctx, ref=ref, message_id=message_id)
         return
     if not exited:
         await reply_in_topic(
             ctx,
             cwd=cwd,
+            topic_number=topic_number,
             rich=plain(f"Claude не вышел за {RESTART_EXIT_TIMEOUT_SECONDS} секунд"),
             message_id=message_id,
         )
         # На экране может быть вопрос /exit о фоновых задачах: кнопки дают на него ответить.
         await post_command_screen(ctx, session=session, only_dialog=False)
         return
-    started = await ctx.terminal.start_claude(
-        pane_id=pane_id, continue_session=True
-    ) or await ctx.terminal.start_claude(pane_id=pane_id, continue_session=False)
+    started = await _start_claude(ctx, pane_id=pane_id, session_id=conversation) is not None
     if not started:
         await reply_in_topic(
-            ctx, cwd=cwd, rich=plain("Не удалось запустить Claude"), message_id=message_id
+            ctx, cwd=cwd, topic_number=topic_number, rich=plain("Не удалось запустить Claude"), message_id=message_id
         )
-        await send_screen(ctx, cwd=cwd, pane_id=pane_id, message_id=None)
+        await send_screen(
+            ctx, cwd=cwd, topic_number=topic_number, pane_id=pane_id, message_id=None
+        )
         return
-    await reply_in_topic(ctx, cwd=cwd, rich=plain("Claude перезапущен"), message_id=message_id)
+    await reply_in_topic(ctx, cwd=cwd, topic_number=topic_number, rich=plain("Claude перезапущен"), message_id=message_id)
+
+
+def _remembered_session_id(ref: TopicRef, *, pane_id: str | None) -> str | None:
+    """Беседа из памяти темы; `pane_id` — только если её вела эта панель."""
+    memory = ref.project.memory.get(ref.topic_number)
+    if memory is None or (pane_id is not None and memory.pane_id != pane_id):
+        return None
+    return memory.session_id
+
+
+async def _start_claude(
+    ctx: BridgeContext, *, pane_id: str, session_id: str | None
+) -> bool | None:
+    """True — продолжена беседа session_id, False — запущен Claude без неё, None — не запущен.
+
+    Беседу темы продолжаем по её session_id: `--continue` взял бы последнюю беседу папки,
+    а это может быть беседа соседней сессии проекта. Если беседы с этим id нет, Claude
+    выходит с ошибкой, и запускаем чистый Claude, а не `--continue`, по той же причине."""
+    if session_id:
+        if await ctx.terminal.start_claude(pane_id=pane_id, resume_session_id=session_id):
+            return True
+    elif await ctx.terminal.start_claude(pane_id=pane_id, continue_session=True):
+        return False
+    return False if await ctx.terminal.start_claude(pane_id=pane_id) else None
 
 
 async def _wait_for_shell(ctx: BridgeContext, *, pane_id: str) -> bool | None:
@@ -547,13 +623,15 @@ async def _wait_for_shell(ctx: BridgeContext, *, pane_id: str) -> bool | None:
     return False
 
 
-async def _reply_no_session(ctx: BridgeContext, *, project: Project, message_id: int) -> None:
+async def _reply_no_session(ctx: BridgeContext, *, ref: TopicRef, message_id: int) -> None:
+    thread_id = await ctx.ensure_topic(cwd=ref.project.cwd, topic_number=ref.topic_number)
     await reply_in_topic(
         ctx,
-        cwd=project.cwd,
+        cwd=ref.project.cwd,
+        topic_number=ref.topic_number,
         rich=plain("Сессии нет"),
         message_id=message_id,
-        keyboard=launch_keyboard(thread_id=project.thread_id),
+        keyboard=launch_keyboard(thread_id=thread_id),
     )
 
 
@@ -569,13 +647,13 @@ async def _on_callback(ctx: BridgeContext, *, callback: IncomingCallback) -> Non
             await ctx.messenger.answer_callback(callback_id=callback.callback_id)
             await ctx.messenger.clear_keyboard(message_id=callback.message_id)
             assert action.thread_id is not None
-            project = _project_by_thread(ctx, thread_id=action.thread_id)
-            if project is None:
+            ref = find_topic(ctx.state, thread_id=action.thread_id)
+            if ref is None:
                 await ctx.messenger.send_text(
                     thread_id=callback.thread_id, rich=plain("Тема не привязана к проекту")
                 )
                 return
-            await _launch(ctx, project=project)
+            await _launch(ctx, ref=ref)
         case "keys":
             await _press_keys(ctx, callback=callback, pane_id=action.pane_id, keys=action.keys)
         case "screen":
@@ -657,30 +735,47 @@ async def _drop_keyboard(ctx: BridgeContext, *, message_id: int) -> None:
     await ctx.messenger.clear_keyboard(message_id=message_id)
 
 
-async def _launch(ctx: BridgeContext, *, project: Project) -> None:
+async def _launch(ctx: BridgeContext, *, ref: TopicRef) -> None:
+    project = ref.project
     cwd = project.cwd
+    topic_number = ref.topic_number
     try:
         agents = {agent.pane_id: agent for agent in await ctx.terminal.list_agents()}
         if (
-            newest_session(ctx.state.sessions.values(), cwd=cwd) is None
-            and adopt_live_agent(ctx, cwd=cwd, agents=agents) is None
+            session_for_topic(ctx.state, cwd=cwd, topic_number=topic_number) is None
+            and adopt_live_agent(ctx, cwd=cwd, topic_number=topic_number, agents=agents) is None
         ):
             pane_id = await ctx.terminal.open_tab(
-                cwd=cwd, label=project.name, workspace_id=project.workspace_id
+                cwd=cwd,
+                label=topic_title(project, topic_number=topic_number),
+                workspace_id=project.workspace_id,
             )
-            started = await ctx.terminal.start_claude(
-                pane_id=pane_id, continue_session=True
-            ) or await ctx.terminal.start_claude(pane_id=pane_id, continue_session=False)
-            if not started:
-                await ctx.send_to_project(cwd=cwd, rich=plain("Не удалось запустить Claude"))
-                await send_screen(ctx, cwd=cwd, pane_id=pane_id, message_id=None)
+            remembered = _remembered_session_id(ref, pane_id=None)
+            resumed = await _start_claude(ctx, pane_id=pane_id, session_id=remembered)
+            if resumed is None:
+                await ctx.send_to_topic(
+                    cwd=cwd, topic_number=topic_number, rich=plain("Не удалось запустить Claude")
+                )
+                await send_screen(
+                    ctx, cwd=cwd, topic_number=topic_number, pane_id=pane_id, message_id=None
+                )
                 return
             # SessionStart может прийти позже или раньше: он сам допишет session_id.
-            if pane_id not in ctx.state.sessions:
-                ctx.state.sessions[pane_id] = Session(
-                    pane_id=pane_id, session_id="", cwd=cwd, started_at=ctx.now()
-                )
+            session = ctx.state.sessions.get(pane_id)
+            if session is None:
+                session = Session(pane_id=pane_id, session_id="", cwd=cwd, started_at=ctx.now())
+                ctx.state.sessions[pane_id] = session
+            # Панель открыли для этой темы: правило «наименьшая свободная» здесь не действует.
+            session.topic_number = topic_number
+            # Хук новой панели ещё молчит: беседу, которую она продолжила, запоминаем сами.
+            project.memory[topic_number] = TopicMemory(
+                pane_id=pane_id, session_id=remembered if resumed else None
+            )
     except TerminalError as error:
-        await ctx.send_to_project(cwd=cwd, rich=plain(f"Не удалось запустить Claude: {error}"))
+        await ctx.send_to_topic(
+            cwd=cwd,
+            topic_number=topic_number,
+            rich=plain(f"Не удалось запустить Claude: {error}"),
+        )
         return
-    await deliver_pending(ctx, cwd=cwd)
+    await deliver_pending(ctx, cwd=cwd, topic_number=topic_number)

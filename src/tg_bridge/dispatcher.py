@@ -7,6 +7,7 @@ from typing import Protocol
 
 from tg_bridge.routing import nearest_project_cwd
 from tg_bridge.state import BridgeState
+from tg_bridge.topics import find_topic
 
 GENERAL_KEY = "general"
 
@@ -98,10 +99,10 @@ def project_key(
     if session is not None:
         return str(session.cwd)
     if thread_id is not None:
-        for project in state.projects.values():
-            if project.thread_id == thread_id:
-                return str(project.cwd)
-        return GENERAL_KEY
+        # Тема «#N» — в очереди своего проекта: иначе нажатие «Запустить» обогнало бы
+        # SessionStart панели, которую оно же открыло.
+        ref = find_topic(state, thread_id=thread_id)
+        return str(ref.project.cwd) if ref is not None else GENERAL_KEY
     if cwd is not None:
         nearest = nearest_project_cwd(
             cwd=cwd, projects=(project.cwd for project in state.projects.values())

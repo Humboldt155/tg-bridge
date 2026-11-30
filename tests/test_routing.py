@@ -9,13 +9,12 @@ from tg_bridge.routing import (
     classify_prompt,
     consume_pending,
     nearest_project_cwd,
-    newest_session,
     session_header,
     should_forward,
     topic_name,
     with_note,
 )
-from tg_bridge.state import Session
+from tg_bridge.state import BridgeState, Session
 
 WORKSPACE = Path("/home/u/Workspace")
 
@@ -92,27 +91,6 @@ def test_consume_pending(prompt: str, pending: list[str], expected: list[str]) -
     assert consume_pending(prompt=prompt, pending=pending) == expected
 
 
-def test_newest_session_picks_latest_start() -> None:
-    start = datetime(2026, 11, 26, 12, 0, tzinfo=UTC)
-    cwd = WORKSPACE / "demo"
-    sessions = [
-        Session(pane_id="old", session_id="s1", cwd=cwd, started_at=start),
-        Session(pane_id="new", session_id="s2", cwd=cwd, started_at=start + timedelta(minutes=5)),
-        Session(
-            pane_id="other_project",
-            session_id="s3",
-            cwd=WORKSPACE / "other",
-            started_at=start + timedelta(minutes=10),
-        ),
-    ]
-
-    newest = newest_session(sessions, cwd=cwd)
-
-    assert newest is not None
-    assert newest.pane_id == "new"
-    assert newest_session(sessions, cwd=WORKSPACE / "missing") is None
-
-
 @pytest.mark.parametrize(
     ("cwd", "projects", "expected"),
     [
@@ -149,8 +127,26 @@ def test_older_session_is_signed_with_rex_label(label: str | None, expected: str
         pane_id="block:new", session_id="s2", cwd=cwd, started_at=started + timedelta(minutes=1)
     )
 
-    assert session_header([older, newer], session=older) == expected
-    assert session_header([older, newer], session=newer) is None
+    state = BridgeState(sessions={"block:old": older, "block:new": newer})
+
+    assert session_header(state, session=older) == expected
+    assert session_header(state, session=newer) is None
+
+
+def test_sessions_in_different_topics_are_not_signed() -> None:
+    started = datetime(2026, 11, 29, 12, 0, tzinfo=UTC)
+    cwd = WORKSPACE / "acme"
+    older = Session(pane_id="block:old", session_id="s1", cwd=cwd, started_at=started)
+    newer = Session(
+        pane_id="block:new",
+        session_id="s2",
+        cwd=cwd,
+        started_at=started + timedelta(minutes=1),
+        topic_number=2,
+    )
+    state = BridgeState(sessions={"block:old": older, "block:new": newer})
+
+    assert session_header(state, session=older) is None
 
 
 def test_long_message_wrapped_by_claude_as_paste_is_still_from_telegram() -> None:

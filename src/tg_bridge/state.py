@@ -10,11 +10,31 @@ from pydantic import BaseModel, Field
 PENDING_TTL = timedelta(minutes=30)
 
 
+class ExtraTopic(BaseModel):
+    """Тема «<проект> #N» для сессии, которая работает рядом с основной."""
+
+    thread_id: int
+    name: str
+
+
+class TopicMemory(BaseModel):
+    """Последняя панель и беседа темы: панель после перезапуска возвращается в свою тему,
+    а кнопка «Запустить» продолжает беседу этой темы, а не соседней."""
+
+    pane_id: str | None = None
+    session_id: str | None = None
+
+
 class Project(BaseModel):
     cwd: Path
+    # name и thread_id — основная тема проекта, номер 1.
     name: str
     thread_id: int
     workspace_id: str | None = None
+    # Номер темы (2, 3, …) → тема.
+    extra_topics: dict[int, ExtraTopic] = Field(default_factory=dict)
+    # Номер темы, включая 1, → её память.
+    memory: dict[int, TopicMemory] = Field(default_factory=dict)
 
 
 class StoredQuestion(BaseModel):
@@ -37,6 +57,8 @@ class Session(BaseModel):
     open_question: StoredQuestion | None = None
     quiet_ticks: int = 0
     quiet_reason: str | None = None
+    # 1 — основная тема проекта; у сессий из старого state.json тоже 1.
+    topic_number: int = 1
 
 
 class OpenPrompt(BaseModel):

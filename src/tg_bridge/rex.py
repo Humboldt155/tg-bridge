@@ -179,10 +179,20 @@ class RexClient:
         except (ValueError, KeyError, IndexError, TypeError) as error:
             raise RexError("rex new: в ответе нет панели новой сессии") from error
 
-    async def start_claude(self, *, pane_id: str, continue_session: bool) -> bool:
-        command = shlex.join(
-            ["claude", *self._launch_args, *(["--continue"] if continue_session else [])]
-        )
+    async def start_claude(
+        self,
+        *,
+        pane_id: str,
+        continue_session: bool = False,
+        resume_session_id: str | None = None,
+    ) -> bool:
+        if resume_session_id:
+            mode = ["--resume", resume_session_id]
+        elif continue_session:
+            mode = ["--continue"]
+        else:
+            mode = []
+        command = shlex.join(["claude", *self._launch_args, *mode])
         # Печатаем только в оболочку: в работающем Claude команда стала бы сообщением.
         probe = await self._probe(pane_id=pane_id)
         if probe is None or not probe.shell_in_foreground:

@@ -9,6 +9,7 @@ from tg_bridge.ports import Keyboard, Messenger, Terminal, TopicMissing
 from tg_bridge.richtext import RichText
 from tg_bridge.routing import topic_name
 from tg_bridge.state import BridgeState, Project, StateStore
+from tg_bridge.topics import remember, set_topic_thread, topic_thread_id, topic_title
 
 
 class BridgeContext:
@@ -40,7 +41,7 @@ class BridgeContext:
     def save(self) -> None:
         self.store.save(self.state)
 
-    async def ensure_topic(self, *, cwd: Path) -> Project:
+    async def ensure_project(self, *, cwd: Path) -> Project:
         project = self.state.projects.get(str(cwd))
         if project is not None:
             return project
@@ -50,52 +51,81 @@ class BridgeContext:
         self.state.projects[str(cwd)] = project
         return project
 
-    async def send_to_project(
+    async def ensure_topic(self, *, cwd: Path, topic_number: int) -> int:
+        """Номер треда темы; основную тему проекта и тему «#N» заводит, если их нет."""
+        project = await self.ensure_project(cwd=cwd)
+        thread_id = topic_thread_id(project, topic_number=topic_number)
+        if thread_id is not None:
+            return thread_id
+        name = topic_title(project, topic_number=topic_number)
+        thread_id = await self.messenger.create_topic(name=name)
+        set_topic_thread(project, topic_number=topic_number, thread_id=thread_id, name=name)
+        return thread_id
+
+    async def _recreate_topic(self, *, cwd: Path, topic_number: int) -> int:
+        """Тему удалили в Telegram: заводим новую под тем же именем."""
+        project = await self.ensure_project(cwd=cwd)
+        name = topic_title(project, topic_number=topic_number)
+        thread_id = await self.messenger.create_topic(name=name)
+        set_topic_thread(project, topic_number=topic_number, thread_id=thread_id, name=name)
+        self.save()
+        return thread_id
+
+    async def send_to_topic(
         self,
         *,
         cwd: Path,
+        topic_number: int,
         rich: RichText,
         silent: bool = False,
         keyboard: Keyboard | None = None,
     ) -> int:
-        project = await self.ensure_topic(cwd=cwd)
+        thread_id = await self.ensure_topic(cwd=cwd, topic_number=topic_number)
         try:
             return await self.messenger.send_text(
-                thread_id=project.thread_id, rich=rich, silent=silent, keyboard=keyboard
+                thread_id=thread_id, rich=rich, silent=silent, keyboard=keyboard
             )
         except TopicMissing:
-            # Тему удалили в Telegram: заводим новую под тем же именем, повторяем один раз.
-            project.thread_id = await self.messenger.create_topic(name=project.name)
-            self.save()
+            # Повторяем один раз: вторая пропажа темы подряд — уже не удаление руками.
+            thread_id = await self._recreate_topic(cwd=cwd, topic_number=topic_number)
             return await self.messenger.send_text(
-                thread_id=project.thread_id, rich=rich, silent=silent, keyboard=keyboard
+                thread_id=thread_id, rich=rich, silent=silent, keyboard=keyboard
             )
 
-    async def send_document_to_project(
+    async def send_document_to_topic(
         self,
         *,
         cwd: Path,
+        topic_number: int,
         filename: str,
         content: bytes,
         caption: str | None = None,
         silent: bool = False,
     ) -> int:
-        project = await self.ensure_topic(cwd=cwd)
+        thread_id = await self.ensure_topic(cwd=cwd, topic_number=topic_number)
         try:
             return await self.messenger.send_document(
-                thread_id=project.thread_id,
+                thread_id=thread_id,
                 filename=filename,
                 content=content,
                 caption=caption,
                 silent=silent,
             )
         except TopicMissing:
-            project.thread_id = await self.messenger.create_topic(name=project.name)
-            self.save()
+            thread_id = await self._recreate_topic(cwd=cwd, topic_number=topic_number)
             return await self.messenger.send_document(
-                thread_id=project.thread_id,
+                thread_id=thread_id,
                 filename=filename,
                 content=content,
                 caption=caption,
                 silent=silent,
             )
+
+    def forget_session(self, *, pane_id: str) -> None:
+        """Убирает сессию, а её панель и беседу оставляет в памяти темы."""
+        session = self.state.sessions.pop(pane_id, None)
+        if session is None:
+            return
+        project = self.state.projects.get(str(session.cwd))
+        if project is not None:
+            remember(project, session=session)

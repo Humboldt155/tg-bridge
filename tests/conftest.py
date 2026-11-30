@@ -352,6 +352,8 @@ class FakeMessenger:
         self.documents: list[SentDocument] = []
         self.topics: list[str] = []
         self.reactions: list[tuple[int, str]] = []
+        # Темы, в которых показан индикатор «печатает…», по порядку вызовов.
+        self.typing: list[int | None] = []
         self.cleared_keyboards: list[int] = []
         self.edits: list[EditedText] = []
         self.callback_answers: list[tuple[str, str | None]] = []
@@ -362,6 +364,8 @@ class FakeMessenger:
         self.download_error: Exception | None = None
         # Ошибки, которые по очереди бросят следующие вызовы send_text.
         self.send_text_errors: list[Exception] = []
+        # Ошибки, которые по очереди бросят следующие вызовы create_topic.
+        self.create_topic_errors: list[Exception] = []
         self._missing_threads: set[int] = set()
         self._held_threads: dict[int, asyncio.Event] = {}
         self._next_message_id = 100
@@ -440,6 +444,8 @@ class FakeMessenger:
 
     async def create_topic(self, *, name: str) -> int:
         self.calls.append("create_topic")
+        if self.create_topic_errors:
+            raise self.create_topic_errors.pop(0)
         self.topics.append(name)
         self._next_thread_id += 1
         return self._next_thread_id
@@ -447,6 +453,9 @@ class FakeMessenger:
     async def set_reaction(self, *, message_id: int, emoji: str) -> None:
         self.calls.append("set_reaction")
         self.reactions.append((message_id, emoji))
+
+    async def send_typing(self, *, thread_id: int | None) -> None:
+        self.typing.append(thread_id)
 
     async def clear_keyboard(self, *, message_id: int) -> None:
         self.calls.append("clear_keyboard")
@@ -489,7 +498,8 @@ class FakeTerminal:
         self.sent_texts: list[tuple[str, str]] = []
         self.screen_reads: list[tuple[str, int]] = []
         self.opened_tabs: list[tuple[Path, str, str | None]] = []
-        self.started: list[tuple[str, bool]] = []
+        # (pane_id, continue_session, resume_session_id) каждого запуска.
+        self.started: list[tuple[str, bool, str | None]] = []
         # Ошибка, которую бросит prompt вместо ответа.
         self.prompt_error: TerminalError | None = None
         # Ошибка, которую бросит list_agents вместо списка.
@@ -546,9 +556,15 @@ class FakeTerminal:
         self.opened_tabs.append((cwd, label, workspace_id))
         return self.new_tab_pane_id
 
-    async def start_claude(self, *, pane_id: str, continue_session: bool) -> bool:
+    async def start_claude(
+        self,
+        *,
+        pane_id: str,
+        continue_session: bool = False,
+        resume_session_id: str | None = None,
+    ) -> bool:
         self.calls.append("start_claude")
-        self.started.append((pane_id, continue_session))
+        self.started.append((pane_id, continue_session, resume_session_id))
         if self.start_results:
             return self.start_results.pop(0)
         return self.pane_exists

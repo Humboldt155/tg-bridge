@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 
 from tg_bridge.dispatcher import QueueDispatcher, project_key
-from tg_bridge.state import BridgeState, Project, Session
+from tg_bridge.state import BridgeState, ExtraTopic, Project, Session
 
 
 async def test_same_key_jobs_run_in_submit_order(queue_dispatcher: QueueDispatcher) -> None:
@@ -99,7 +99,9 @@ APP = Path("/w/app")
 
 def make_state() -> BridgeState:
     state = BridgeState()
-    state.projects[str(APP)] = Project(cwd=APP, name="app", thread_id=11)
+    state.projects[str(APP)] = Project(
+        cwd=APP, name="app", thread_id=11, extra_topics={2: ExtraTopic(thread_id=12, name="app #2")}
+    )
     state.sessions["p1"] = Session(
         pane_id="p1", session_id="s1", cwd=APP, started_at=datetime(2026, 11, 26, tzinfo=UTC)
     )
@@ -114,6 +116,7 @@ def make_state() -> BridgeState:
         pytest.param({"pane_id": "p9", "cwd": Path("/w/new")}, "/w/new", id="new_project_cwd"),
         pytest.param({"pane_id": "p9"}, "general", id="unknown_pane_without_cwd"),
         pytest.param({"thread_id": 11}, str(APP), id="project_thread"),
+        pytest.param({"thread_id": 12}, str(APP), id="extra_topic_thread"),
         pytest.param({"thread_id": 99}, "general", id="unknown_thread"),
         pytest.param({"thread_id": None}, "general", id="main_topic"),
         pytest.param(

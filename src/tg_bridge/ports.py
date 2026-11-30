@@ -49,7 +49,16 @@ class Terminal(Protocol):
         """Открывает новый терминал в папке проекта и возвращает pane_id его панели."""
         ...
 
-    async def start_claude(self, *, pane_id: str, continue_session: bool) -> bool: ...
+    async def start_claude(
+        self,
+        *,
+        pane_id: str,
+        continue_session: bool = False,
+        resume_session_id: str | None = None,
+    ) -> bool:
+        """`resume_session_id` — продолжить эту беседу (`--resume`), он важнее
+        `continue_session` (`--continue`, последняя беседа папки)."""
+        ...
 
     async def shell_in_foreground(self, *, pane_id: str) -> bool | None:
         """True — в панели осталась одна оболочка, программ в ней нет. None — панели нет."""
@@ -131,6 +140,10 @@ class Messenger(Protocol):
         ...
 
     async def set_reaction(self, *, message_id: int, emoji: str) -> None: ...
+
+    async def send_typing(self, *, thread_id: int | None) -> None:
+        """Показывает в теме «печатает…» примерно на 5 секунд."""
+        ...
 
     async def clear_keyboard(self, *, message_id: int) -> None: ...
 

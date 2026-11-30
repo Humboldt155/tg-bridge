@@ -270,7 +270,7 @@ def build_stored(*, pane_id: str, question: StoredQuestion) -> PromptMessage:
 async def post_prompt(
     ctx: BridgeContext, session: Session, message: PromptMessage, *, silent: bool = False
 ) -> None:
-    header = session_header(ctx.state.sessions.values(), session=session)
+    header = session_header(ctx.state, session=session)
     reserve = utf16_len(header + "\n") if header else 0
     parts = pack_messages([message.rich], limit=MESSAGE_LIMIT - reserve)
     if header:
@@ -278,17 +278,18 @@ async def post_prompt(
     message_id = 0
     for index, part in enumerate(parts):
         is_last = index == len(parts) - 1
-        message_id = await ctx.send_to_project(
+        message_id = await ctx.send_to_topic(
             cwd=session.cwd,
+            topic_number=session.topic_number,
             rich=part,
             silent=silent,
             keyboard=message.keyboard if is_last else None,
         )
-    # Номер темы берём после отправки: send_to_project мог завести тему заново.
-    project = await ctx.ensure_topic(cwd=session.cwd)
+    # Номер треда берём после отправки: send_to_topic мог завести тему заново.
+    thread_id = await ctx.ensure_topic(cwd=session.cwd, topic_number=session.topic_number)
     ctx.state.prompts[message_id] = OpenPrompt(
         message_id=message_id,
-        thread_id=project.thread_id,
+        thread_id=thread_id,
         pane_id=session.pane_id,
         kind=message.kind,
         option_count=message.option_count,
@@ -303,7 +304,7 @@ async def refresh_screen(
     assert record.kind in SCREEN_KINDS
     dialog_open = not input_box_visible(screen)
     message = build_screen(pane_id=session.pane_id, screen=screen, kind=record.kind)
-    header = session_header(ctx.state.sessions.values(), session=session)
+    header = session_header(ctx.state, session=session)
     rich = concat([plain(header), message.rich], separator="\n") if header else message.rich
     if not dialog_open:
         ctx.state.prompts.pop(record.message_id, None)

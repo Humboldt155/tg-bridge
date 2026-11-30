@@ -7,6 +7,7 @@ from tg_bridge.context import BridgeContext
 from tg_bridge.events import HookEvent, SendFileRequest
 from tg_bridge.outbound import handle_hook_event, handle_send_file, send_answer
 from tg_bridge.ports import AgentInfo
+from tg_bridge.state import Session
 from tg_bridge.telegram_api import TelegramError
 from tg_bridge.richtext import (
     FILE_THRESHOLD,
@@ -66,20 +67,29 @@ async def stop(
     )
 
 
+async def start_legacy_pair(ctx: BridgeContext, *, cwd: Path, wall_clock: WallClock) -> None:
+    """Сессии old и new в основной теме, как их оставил мост до отдельных тем."""
+    await start(ctx, pane_id="old", cwd=cwd, session_id="s1")
+    wall_clock.advance(seconds=60)
+    ctx.state.sessions["new"] = Session(
+        pane_id="new", session_id="s2", cwd=cwd, started_at=wall_clock.now()
+    )
+
+
 def sent_texts(messenger: FakeMessenger) -> list[str]:
     return [sent.rich.text for sent in messenger.texts]
 
 
-async def test_session_start_creates_topic_once(
+async def test_repeated_session_start_of_same_pane_creates_topic_once(
     ctx: BridgeContext, messenger: FakeMessenger, workspace: Path
 ) -> None:
     cwd = project_dir(workspace=workspace)
 
     await start(ctx, pane_id="p1", cwd=cwd, session_id="s1")
-    await start(ctx, pane_id="p2", cwd=cwd, session_id="s2")
+    await start(ctx, pane_id="p1", cwd=cwd, session_id="s2", source="resume")
 
     assert messenger.topics == ["acme"]
-    assert set(ctx.state.sessions) == {"p1", "p2"}
+    assert set(ctx.state.sessions) == {"p1"}
     assert ctx.state.projects[str(cwd)].thread_id == 11
     assert ctx.store.load() == ctx.state
 
@@ -329,14 +339,12 @@ async def test_background_tasks_line_is_not_in_md_file(
     assert messenger.documents[0].content.decode("utf-8") == answer
 
 
-async def test_older_session_answer_is_labelled(
+async def test_older_legacy_session_answer_is_labelled(
     ctx: BridgeContext, messenger: FakeMessenger, workspace: Path, wall_clock: WallClock
 ) -> None:
     cwd = project_dir(workspace=workspace)
     ctx.state.away = True
-    await start(ctx, pane_id="old", cwd=cwd, session_id="s1")
-    wall_clock.advance(seconds=60)
-    await start(ctx, pane_id="new", cwd=cwd, session_id="s2")
+    await start_legacy_pair(ctx, cwd=cwd, wall_clock=wall_clock)
 
     await stop(ctx, pane_id="old", cwd=cwd, answer="Старый ответ")
     await stop(ctx, pane_id="new", cwd=cwd, answer="Новый ответ")
@@ -358,9 +366,7 @@ async def test_older_session_answer_is_labelled_with_rex_session_name(
             pane_id="old", status="idle", cwd=cwd, title="t", workspace_id="session:1", label="acme"
         )
     ]
-    await start(ctx, pane_id="old", cwd=cwd, session_id="s1")
-    wall_clock.advance(seconds=60)
-    await start(ctx, pane_id="new", cwd=cwd, session_id="s2")
+    await start_legacy_pair(ctx, cwd=cwd, wall_clock=wall_clock)
 
     await stop(ctx, pane_id="old", cwd=cwd, answer="Старый ответ")
 
@@ -406,9 +412,7 @@ async def test_older_session_label_shifts_markup(
 ) -> None:
     cwd = project_dir(workspace=workspace)
     ctx.state.away = True
-    await start(ctx, pane_id="old", cwd=cwd, session_id="s1")
-    wall_clock.advance(seconds=60)
-    await start(ctx, pane_id="new", cwd=cwd, session_id="s2")
+    await start_legacy_pair(ctx, cwd=cwd, wall_clock=wall_clock)
 
     await stop(ctx, pane_id="old", cwd=cwd, answer="**жирный** текст")
 
@@ -474,9 +478,10 @@ async def test_unknown_pane_in_subfolder_joins_existing_project(
 
     await stop(ctx, pane_id="p2", cwd=cwd / "src" / "pkg", answer="Ответ")
 
-    assert messenger.topics == ["acme"]
+    # p1 жива и держит основную тему: p2 — вторая сессия проекта, а не тема подпапки.
+    assert messenger.topics == ["acme", "acme #2"]
     assert ctx.state.sessions["p2"].cwd == cwd
-    assert messenger.texts[0].thread_id == ctx.state.projects[str(cwd)].thread_id
+    assert messenger.texts[0].thread_id == thread_of(ctx, cwd=cwd, topic_number=2)
 
 
 async def test_session_start_from_subfolder_uses_event_cwd(
@@ -637,9 +642,7 @@ async def test_labelled_messages_fit_telegram_limit(
     second = "б" * 94
     answer = "а" * (MESSAGE_LIMIT - 2 - len(second)) + "\n\n" + second
     assert utf16_len(answer) == MESSAGE_LIMIT
-    await start(ctx, pane_id="old", cwd=cwd, session_id="s1")
-    wall_clock.advance(seconds=60)
-    await start(ctx, pane_id="new", cwd=cwd, session_id="s2")
+    await start_legacy_pair(ctx, cwd=cwd, wall_clock=wall_clock)
 
     await stop(ctx, pane_id="old", cwd=cwd, answer=answer, tasks=3)
 
@@ -853,14 +856,12 @@ async def test_long_plan_is_split_with_keyboard_on_last_part(
     assert list(ctx.state.prompts) == [messenger.texts[-1].message_id]
 
 
-async def test_question_from_older_session_has_header(
+async def test_question_from_older_legacy_session_has_header(
     ctx: BridgeContext, messenger: FakeMessenger, workspace: Path, wall_clock: WallClock
 ) -> None:
     cwd = project_dir(workspace=workspace)
     ctx.state.away = True
-    await start(ctx, pane_id="old", cwd=cwd)
-    wall_clock.advance(seconds=60)
-    await start(ctx, pane_id="new", cwd=cwd, session_id="s2")
+    await start_legacy_pair(ctx, cwd=cwd, wall_clock=wall_clock)
 
     await tool_event(
         ctx,
@@ -1199,3 +1200,178 @@ async def test_task_notification_keeps_away_mode(
     await prompt(ctx, pane_id="p1", cwd=cwd, text="<task-notification>задача готова")
 
     assert ctx.state.away is True
+
+
+def thread_of(ctx: BridgeContext, *, cwd: Path, topic_number: int) -> int:
+    project = ctx.state.projects[str(cwd)]
+    if topic_number == 1:
+        return project.thread_id
+    return project.extra_topics[topic_number].thread_id
+
+
+async def end(ctx: BridgeContext, *, pane_id: str, cwd: Path, reason: str) -> None:
+    await handle_hook_event(
+        ctx, HookEvent(name="SessionEnd", pane_id=pane_id, session_id="s1", cwd=cwd, reason=reason)
+    )
+
+
+async def test_second_live_session_gets_own_topic(
+    ctx: BridgeContext, messenger: FakeMessenger, workspace: Path
+) -> None:
+    cwd = project_dir(workspace=workspace)
+
+    await start(ctx, pane_id="p1", cwd=cwd, session_id="s1")
+    await start(ctx, pane_id="p2", cwd=cwd, session_id="s2")
+
+    assert messenger.topics == ["acme", "acme #2"]
+    assert ctx.state.sessions["p1"].topic_number == 1
+    assert ctx.state.sessions["p2"].topic_number == 2
+    assert ctx.store.load() == ctx.state
+
+
+async def test_answer_goes_to_session_topic_without_header(
+    ctx: BridgeContext, messenger: FakeMessenger, workspace: Path
+) -> None:
+    cwd = project_dir(workspace=workspace)
+    await start(ctx, pane_id="p1", cwd=cwd, session_id="s1")
+    await start(ctx, pane_id="p2", cwd=cwd, session_id="s2")
+    ctx.state.away = True
+
+    await stop(ctx, pane_id="p2", cwd=cwd, answer="готово")
+
+    [sent] = messenger.texts
+    assert sent.thread_id == thread_of(ctx, cwd=cwd, topic_number=2)
+    assert sent.rich.text == "готово"
+
+
+async def test_closed_extra_topic_is_reused(
+    ctx: BridgeContext, messenger: FakeMessenger, workspace: Path
+) -> None:
+    cwd = project_dir(workspace=workspace)
+    await start(ctx, pane_id="p1", cwd=cwd, session_id="s1")
+    await start(ctx, pane_id="p2", cwd=cwd, session_id="s2")
+    await end(ctx, pane_id="p2", cwd=cwd, reason="logout")
+
+    await start(ctx, pane_id="p3", cwd=cwd, session_id="s3")
+
+    assert messenger.topics == ["acme", "acme #2"]
+    assert ctx.state.sessions["p3"].topic_number == 2
+
+
+async def test_clear_keeps_session_topic(
+    ctx: BridgeContext, messenger: FakeMessenger, workspace: Path
+) -> None:
+    cwd = project_dir(workspace=workspace)
+    await start(ctx, pane_id="p1", cwd=cwd, session_id="s1")
+    await start(ctx, pane_id="p2", cwd=cwd, session_id="s2")
+    await end(ctx, pane_id="p2", cwd=cwd, reason="clear")
+
+    await start(ctx, pane_id="p2", cwd=cwd, session_id="s3", source="clear")
+
+    assert ctx.state.sessions["p2"].topic_number == 2
+    assert ctx.state.projects[str(cwd)].memory[2].session_id == "s3"
+    assert messenger.topics == ["acme", "acme #2"]
+
+
+async def test_restarted_pane_returns_to_its_topic(
+    ctx: BridgeContext, messenger: FakeMessenger, workspace: Path
+) -> None:
+    cwd = project_dir(workspace=workspace)
+    await start(ctx, pane_id="p1", cwd=cwd, session_id="s1")
+    await start(ctx, pane_id="p2", cwd=cwd, session_id="s2")
+    await end(ctx, pane_id="p1", cwd=cwd, reason="prompt_input_exit")
+    await end(ctx, pane_id="p2", cwd=cwd, reason="prompt_input_exit")
+
+    await start(ctx, pane_id="p2", cwd=cwd, session_id="s2")
+
+    assert ctx.state.sessions["p2"].topic_number == 2
+    assert messenger.topics == ["acme", "acme #2"]
+
+
+async def test_deleted_extra_topic_recreated_with_its_name(
+    ctx: BridgeContext, messenger: FakeMessenger, workspace: Path
+) -> None:
+    cwd = project_dir(workspace=workspace)
+    await start(ctx, pane_id="p1", cwd=cwd, session_id="s1")
+    await start(ctx, pane_id="p2", cwd=cwd, session_id="s2")
+    old_thread = thread_of(ctx, cwd=cwd, topic_number=2)
+    messenger.fail_once_in(old_thread)
+    ctx.state.away = True
+
+    await stop(ctx, pane_id="p2", cwd=cwd, answer="Ответ")
+
+    new_thread = thread_of(ctx, cwd=cwd, topic_number=2)
+    assert new_thread != old_thread
+    assert messenger.topics == ["acme", "acme #2", "acme #2"]
+    assert [(sent.thread_id, sent.rich.text) for sent in messenger.texts] == [(new_thread, "Ответ")]
+    assert ctx.store.load().projects[str(cwd)].extra_topics[2].thread_id == new_thread
+
+
+async def test_send_file_goes_to_session_topic(
+    ctx: BridgeContext, messenger: FakeMessenger, workspace: Path, tmp_path: Path
+) -> None:
+    cwd = project_dir(workspace=workspace)
+    await start(ctx, pane_id="p1", cwd=cwd, session_id="s1")
+    await start(ctx, pane_id="p2", cwd=cwd, session_id="s2")
+    report = tmp_path / "report.csv"
+    report.write_bytes(b"a,b\n")
+
+    error = await handle_send_file(
+        ctx, SendFileRequest(type="send_file", pane_id="p2", path=str(report))
+    )
+
+    assert error is None
+    [document] = messenger.documents
+    assert document.thread_id == thread_of(ctx, cwd=cwd, topic_number=2)
+
+
+async def test_long_answer_file_is_named_after_session_topic(
+    ctx: BridgeContext, messenger: FakeMessenger, workspace: Path
+) -> None:
+    cwd = project_dir(workspace=workspace)
+    await start(ctx, pane_id="p1", cwd=cwd, session_id="s1")
+    await start(ctx, pane_id="p2", cwd=cwd, session_id="s2")
+    ctx.state.away = True
+
+    await stop(ctx, pane_id="p2", cwd=cwd, answer="x" * (FILE_THRESHOLD + 1))
+
+    [document] = messenger.documents
+    assert document.filename == "acme #2.md"
+    assert document.thread_id == thread_of(ctx, cwd=cwd, topic_number=2)
+
+
+async def test_question_goes_to_session_topic(
+    ctx: BridgeContext, messenger: FakeMessenger, workspace: Path
+) -> None:
+    cwd = project_dir(workspace=workspace)
+    await start(ctx, pane_id="p1", cwd=cwd, session_id="s1")
+    await start(ctx, pane_id="p2", cwd=cwd, session_id="s2")
+    ctx.state.away = True
+
+    await tool_event(
+        ctx,
+        name="PreToolUse",
+        pane_id="p2",
+        cwd=cwd,
+        tool_name="AskUserQuestion",
+        tool_input=COLOR_QUESTION,
+    )
+
+    [sent] = messenger.texts
+    assert sent.thread_id == thread_of(ctx, cwd=cwd, topic_number=2)
+    assert ctx.state.prompts[sent.message_id].thread_id == sent.thread_id
+
+
+async def test_session_without_new_topic_does_not_share_number(
+    ctx: BridgeContext, messenger: FakeMessenger, workspace: Path
+) -> None:
+    cwd = project_dir(workspace=workspace)
+    await start(ctx, pane_id="p1", cwd=cwd, session_id="s1")
+    messenger.create_topic_errors.append(TelegramError("429 Too Many Requests"))
+    with pytest.raises(TelegramError):
+        await start(ctx, pane_id="p2", cwd=cwd, session_id="s2")
+
+    await start(ctx, pane_id="p3", cwd=cwd, session_id="s3")
+
+    numbers = {pane_id: session.topic_number for pane_id, session in ctx.state.sessions.items()}
+    assert numbers == {"p1": 1, "p2": 2, "p3": 3}

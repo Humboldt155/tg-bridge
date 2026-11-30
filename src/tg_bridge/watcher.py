@@ -12,6 +12,7 @@ from tg_bridge.prompts import build_screen, close_prompts, close_question, post_
 from tg_bridge.richtext import plain
 from tg_bridge.routing import should_forward
 from tg_bridge.state import BridgeState, Session
+from tg_bridge.topics import topic_thread_id
 
 FAST_INTERVAL = 3.0
 SLOW_INTERVAL = 15.0
@@ -32,6 +33,29 @@ def tick_interval(state: BridgeState) -> float:
         or any(state.pending_launch.values())
     )
     return FAST_INTERVAL if watching else SLOW_INTERVAL
+
+
+def typing_threads(state: BridgeState, *, agents: dict[str, AgentInfo]) -> set[int]:
+    """Темы, где Claude сейчас работает над ходом, ответ на который придёт в Telegram.
+
+    Индикатор «печатает…» держится около 5 секунд, поэтому его обновляет каждый быстрый проход."""
+    threads: set[int] = set()
+    for session in state.sessions.values():
+        agent = agents.get(session.pane_id)
+        project = state.projects.get(str(session.cwd))
+        thread_id = (
+            topic_thread_id(project, topic_number=session.topic_number)
+            if project is not None
+            else None
+        )
+        if (
+            agent is not None
+            and agent.status == "working"
+            and thread_id is not None
+            and should_forward(away=state.away, led_by_telegram=session.led_by_telegram)
+        ):
+            threads.add(thread_id)
+    return threads
 
 
 def purge_expired_pending(state: BridgeState, *, now: datetime) -> int:
@@ -60,7 +84,7 @@ async def handle_session_tick(ctx: BridgeContext, *, pane_id: str, agent: AgentI
             # Список Rex может на тик отстать от только что открытой панели.
             if _count_quiet(session, reason=PANE_MISSING) >= QUIET_TICKS:
                 await close_prompts(ctx, pane_id=pane_id)
-                del ctx.state.sessions[pane_id]
+                ctx.forget_session(pane_id=pane_id)
         else:
             # Сессию Rex могли переименовать, а подхваченная сессия имени ещё не знает.
             session.label = agent.label or None
@@ -113,7 +137,11 @@ async def _watch_pane(ctx: BridgeContext, *, session: Session, agent: AgentInfo)
         await close_question(ctx, session=session)
     elif reason == TURN_WITHOUT_STOP:
         if forward:
-            await ctx.send_to_project(cwd=session.cwd, rich=plain(TURN_WITHOUT_ANSWER))
+            await ctx.send_to_topic(
+                cwd=session.cwd,
+                topic_number=session.topic_number,
+                rich=plain(TURN_WITHOUT_ANSWER),
+            )
         session.open_turns = 0
     elif forward:
         screen = await ctx.terminal.read_screen(pane_id=pane_id)

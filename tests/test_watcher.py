@@ -6,7 +6,13 @@ import pytest
 from tg_bridge.context import BridgeContext
 from tg_bridge.ports import AgentInfo, TerminalError
 from tg_bridge.state import BridgeState, OpenPrompt, Session, StoredQuestion
-from tg_bridge.watcher import handle_session_tick, purge_expired_pending, tick_interval
+from tg_bridge.state import ExtraTopic, Project
+from tg_bridge.watcher import (
+    handle_session_tick,
+    purge_expired_pending,
+    tick_interval,
+    typing_threads,
+)
 from tests.conftest import COLOR_QUESTION, FakeMessenger, FakeTerminal, pending, pending_texts
 
 PANE = "p1"
@@ -395,3 +401,73 @@ async def test_real_dialog_after_command_screen_is_not_duplicated(
         await handle_session_tick(ctx, pane_id=PANE, agent=make_agent("blocked"))
 
     assert messenger.texts == []
+
+
+@pytest.mark.parametrize(
+    ("status", "away", "led_by_telegram", "project_known", "expected"),
+    [
+        pytest.param("working", True, False, True, {11}, id="away"),
+        pytest.param("working", False, True, True, {11}, id="turn_led_from_telegram"),
+        pytest.param("working", False, False, True, set(), id="user_at_mac"),
+        pytest.param("done", True, True, True, set(), id="turn_finished"),
+        pytest.param("blocked", True, True, True, set(), id="waits_for_answer"),
+        pytest.param("working", True, True, False, set(), id="session_without_topic"),
+    ],
+)
+def test_typing_threads(
+    ctx: BridgeContext,
+    status: str,
+    away: bool,
+    led_by_telegram: bool,
+    project_known: bool,
+    expected: set[int],
+) -> None:
+    ctx.state.away = away
+    add_session(ctx, led_by_telegram=led_by_telegram)
+    if project_known:
+        ctx.state.projects["/w/app"] = Project(cwd=Path("/w/app"), name="app", thread_id=11)
+
+    assert typing_threads(ctx.state, agents={PANE: make_agent(status)}) == expected
+
+
+def test_typing_is_shown_once_per_topic_and_not_for_closed_pane(ctx: BridgeContext) -> None:
+    ctx.state.away = True
+    ctx.state.projects["/w/app"] = Project(cwd=Path("/w/app"), name="app", thread_id=11)
+    add_session(ctx)
+    for pane_id in ("p2", "p3"):
+        ctx.state.sessions[pane_id] = ctx.state.sessions[PANE].model_copy(update={"pane_id": pane_id})
+    agents = {PANE: make_agent("working"), "p2": make_agent("working", pane_id="p2")}
+
+    assert typing_threads(ctx.state, agents=agents) == {11}
+
+
+async def test_missing_pane_keeps_session_id_in_topic(ctx: BridgeContext) -> None:
+    cwd = Path("/w/app")
+    ctx.state.projects[str(cwd)] = Project(
+        cwd=cwd, name="app", thread_id=11, extra_topics={2: ExtraTopic(thread_id=12, name="app #2")}
+    )
+    add_session(ctx)
+    ctx.state.sessions["p2"] = Session(
+        pane_id="p2", session_id="s2", cwd=cwd, started_at=NOW, topic_number=2
+    )
+
+    for _ in range(2):
+        for pane_id in (PANE, "p2"):
+            await handle_session_tick(ctx, pane_id=pane_id, agent=None)
+
+    assert ctx.state.sessions == {}
+    memory = ctx.state.projects[str(cwd)].memory
+    assert (memory[1].pane_id, memory[1].session_id) == (PANE, "s1")
+    assert (memory[2].pane_id, memory[2].session_id) == ("p2", "s2")
+
+
+def test_typing_shown_in_session_topic(ctx: BridgeContext) -> None:
+    ctx.state.projects["/w/app"] = Project(
+        cwd=Path("/w/app"),
+        name="app",
+        thread_id=11,
+        extra_topics={2: ExtraTopic(thread_id=12, name="app #2")},
+    )
+    add_session(ctx, led_by_telegram=True, topic_number=2)
+
+    assert typing_threads(ctx.state, agents={PANE: make_agent("working")}) == {12}

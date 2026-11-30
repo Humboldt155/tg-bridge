@@ -26,7 +26,12 @@ from tg_bridge.rex import RexClient
 from tg_bridge.socket_server import serve
 from tg_bridge.state import StateStore
 from tg_bridge.telegram_api import TelegramClient, TelegramError, parse_update
-from tg_bridge.watcher import handle_session_tick, purge_expired_pending, tick_interval
+from tg_bridge.watcher import (
+    handle_session_tick,
+    purge_expired_pending,
+    tick_interval,
+    typing_threads,
+)
 
 DEFAULT_ENV_FILE = Path.home() / ".config/tg-bridge/env"
 POLL_ERROR_PAUSE = 5.0
@@ -159,6 +164,9 @@ async def watch_once(ctx: BridgeContext, *, queued: set[str]) -> None:
         # Ошибка разбора ответа Rex содержит сам ответ: в журнал — только тип.
         logger.warning("Проход наблюдателя пропущен: %s", type(error).__name__)
         return
+    # Мимо очередей проектов: индикатор не должен ждать, пока проект занят своим заданием.
+    for thread_id in sorted(typing_threads(ctx.state, agents=agents)):
+        await ctx.messenger.send_typing(thread_id=thread_id)
     for pane_id in pane_ids:
         if pane_id in queued:
             continue

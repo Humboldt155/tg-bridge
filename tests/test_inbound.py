@@ -37,7 +37,14 @@ from tg_bridge.ports import (
 from tg_bridge.prompts import encode_keys, encode_screen, keypad
 from tg_bridge.richtext import MESSAGE_LIMIT, plain, utf16_len
 from tg_bridge.routing import with_note
-from tg_bridge.state import OpenPrompt, Project, Session, StoredQuestion
+from tg_bridge.state import (
+    ExtraTopic,
+    OpenPrompt,
+    Project,
+    Session,
+    StoredQuestion,
+    TopicMemory,
+)
 
 THREAD_ID = 7
 LAUNCH_BUTTON = [[Button(text="Запустить", data=f"l|{THREAD_ID}")]]
@@ -59,9 +66,8 @@ def project_cwd(ctx: BridgeContext, workspace: Path) -> Path:
 
 
 def add_session(ctx: BridgeContext, *, pane_id: str, cwd: Path, **fields: object) -> Session:
-    session = Session(
-        pane_id=pane_id, session_id="s-" + pane_id, cwd=cwd, started_at=ctx.now(), **fields
-    )
+    fields.setdefault("session_id", "s-" + pane_id)
+    session = Session(pane_id=pane_id, cwd=cwd, started_at=ctx.now(), **fields)
     ctx.state.sessions[pane_id] = session
     return session
 
@@ -471,7 +477,7 @@ async def test_launch_continues_then_delivers_pending_text(
     assert messenger.callback_answers == [("cb1", None)]
     assert messenger.cleared_keyboards == [60]
     assert terminal.opened_tabs == [(project_cwd, "acme", "w1")]
-    assert terminal.started == [("new-pane", True)]
+    assert terminal.started == [("new-pane", True, None)]
     assert terminal.prompts == [("new-pane", with_note("привет"))]
     assert ctx.state.pending_launch == {}
     session = ctx.state.sessions["new-pane"]
@@ -581,7 +587,7 @@ async def test_launch_falls_back_to_fresh_session(
 
     await handle_update(ctx, launch_press(settings))
 
-    assert terminal.started == [("new-pane", True), ("new-pane", False)]
+    assert terminal.started == [("new-pane", True, None), ("new-pane", False, None)]
     assert messenger.texts == []
 
 
@@ -1846,7 +1852,7 @@ async def test_recreated_topic_keeps_renamed_name(
     await handle_update(ctx, topic_renamed(settings, name="Сингента"))
     messenger.fail_once_in(THREAD_ID)
 
-    await ctx.send_to_project(cwd=project_cwd, rich=plain("ответ"))
+    await ctx.send_to_topic(cwd=project_cwd, topic_number=1, rich=plain("ответ"))
 
     assert messenger.topics == ["Сингента"]
 
@@ -2234,10 +2240,30 @@ async def test_refreshed_screen_of_older_session_keeps_its_signature(
 
 
 @pytest.mark.parametrize(
-    ("start_results", "expected_started"),
+    ("session_id", "remembered", "start_results", "expected_started"),
     [
-        pytest.param([True], [("p1", True)], id="conversation_continues"),
-        pytest.param([False, True], [("p1", True), ("p1", False)], id="nothing_to_continue"),
+        pytest.param("s1", None, [True], [("p1", False, "s1")], id="own_conversation_resumes"),
+        pytest.param(
+            "s1",
+            None,
+            [False, True],
+            [("p1", False, "s1"), ("p1", False, None)],
+            id="resume_fails_starts_fresh",
+        ),
+        pytest.param(
+            "", ("p1", "s0"), [True], [("p1", False, "s0")], id="topic_memory_when_hook_silent"
+        ),
+        pytest.param(
+            "",
+            ("p0", "s0"),
+            [True],
+            [("p1", True, None)],
+            id="memory_of_previous_pane_is_not_resumed",
+        ),
+        pytest.param("", None, [True], [("p1", True, None)], id="unknown_conversation_continues"),
+        pytest.param(
+            "", None, [False, True], [("p1", True, None), ("p1", False, None)], id="nothing_to_continue"
+        ),
     ],
 )
 async def test_restart_exits_claude_and_starts_it_again_in_same_pane(
@@ -2247,10 +2273,17 @@ async def test_restart_exits_claude_and_starts_it_again_in_same_pane(
     terminal: FakeTerminal,
     pauses: FakePauses,
     project_cwd: Path,
+    session_id: str,
+    remembered: tuple[str, str] | None,
     start_results: list[bool],
-    expected_started: list[tuple[str, bool]],
+    expected_started: list[tuple[str, bool, str | None]],
 ) -> None:
-    add_session(ctx, pane_id="p1", cwd=project_cwd)
+    add_session(ctx, pane_id="p1", cwd=project_cwd, session_id=session_id)
+    if remembered is not None:
+        pane_id, conversation = remembered
+        ctx.state.projects[str(project_cwd)].memory[1] = TopicMemory(
+            pane_id=pane_id, session_id=conversation
+        )
     terminal.agents = [agent(pane_id="p1", cwd=project_cwd, status="done")]
     terminal.shell_results = [False, False, True]
     terminal.start_results = list(start_results)
@@ -2361,5 +2394,277 @@ async def test_restart_reports_failed_start(
 
     await handle_update(ctx, message(settings, text="/restart"))
 
-    assert terminal.started == [("p1", True), ("p1", False)]
+    assert terminal.started == [("p1", False, "s-p1"), ("p1", False, None)]
     assert sent_texts(messenger) == ["Не удалось запустить Claude", "bash: claude: command not found"]
+
+
+@pytest.mark.parametrize(
+    ("text", "outcome", "expected_typing"),
+    [
+        pytest.param("привет", PromptOutcome.ACCEPTED, [THREAD_ID], id="plain_text_starts_turn"),
+        pytest.param("/clear", PromptOutcome.ACCEPTED, [], id="slash_command"),
+        pytest.param("привет", PromptOutcome.BLOCKED, [], id="pane_waits_for_answer"),
+        pytest.param("привет", PromptOutcome.MISSING, [], id="no_session"),
+    ],
+)
+async def test_typing_is_shown_as_soon_as_text_is_accepted(
+    ctx: BridgeContext,
+    settings: Settings,
+    messenger: FakeMessenger,
+    terminal: FakeTerminal,
+    project_cwd: Path,
+    text: str,
+    outcome: PromptOutcome,
+    expected_typing: list[int],
+) -> None:
+    add_session(ctx, pane_id="p1", cwd=project_cwd)
+    terminal.agents = [agent(pane_id="p1", cwd=project_cwd)]
+    terminal.prompt_outcome = outcome
+
+    await handle_update(ctx, message(settings, text=text))
+
+    assert messenger.typing == expected_typing
+
+
+EXTRA_THREAD_ID = 70
+
+
+def add_extra_topic(ctx: BridgeContext, *, cwd: Path) -> None:
+    ctx.state.projects[str(cwd)].extra_topics[2] = ExtraTopic(
+        thread_id=EXTRA_THREAD_ID, name="acme #2"
+    )
+
+
+async def test_text_in_extra_topic_goes_to_its_session(
+    ctx: BridgeContext,
+    settings: Settings,
+    terminal: FakeTerminal,
+    wall_clock: WallClock,
+    project_cwd: Path,
+) -> None:
+    add_extra_topic(ctx, cwd=project_cwd)
+    add_session(ctx, pane_id="p2", cwd=project_cwd, topic_number=2)
+    wall_clock.advance(seconds=60)
+    add_session(ctx, pane_id="p1", cwd=project_cwd)
+
+    await handle_update(ctx, message(settings, text="привет", thread_id=EXTRA_THREAD_ID))
+
+    assert terminal.prompts == [("p2", with_note("привет"))]
+
+
+async def test_text_in_main_topic_goes_to_main_session_even_if_extra_is_newer(
+    ctx: BridgeContext,
+    settings: Settings,
+    terminal: FakeTerminal,
+    wall_clock: WallClock,
+    project_cwd: Path,
+) -> None:
+    add_extra_topic(ctx, cwd=project_cwd)
+    add_session(ctx, pane_id="p1", cwd=project_cwd)
+    wall_clock.advance(seconds=60)
+    add_session(ctx, pane_id="p2", cwd=project_cwd, topic_number=2)
+
+    await handle_update(ctx, message(settings, text="привет"))
+
+    assert terminal.prompts == [("p1", with_note("привет"))]
+
+
+async def test_text_in_main_topic_without_its_session_does_not_go_to_extra(
+    ctx: BridgeContext,
+    settings: Settings,
+    messenger: FakeMessenger,
+    terminal: FakeTerminal,
+    project_cwd: Path,
+) -> None:
+    add_extra_topic(ctx, cwd=project_cwd)
+    add_session(ctx, pane_id="p2", cwd=project_cwd, topic_number=2)
+    terminal.agents = [agent(pane_id="p2", cwd=project_cwd)]
+
+    await handle_update(ctx, message(settings, text="привет"))
+
+    assert terminal.prompts == []
+    [sent] = messenger.texts
+    assert (sent.thread_id, sent.rich.text, sent.keyboard) == (
+        THREAD_ID,
+        "Сессии нет. Ждёт отправки: 1",
+        LAUNCH_BUTTON,
+    )
+
+
+async def test_extra_topic_without_session_keeps_text_under_its_key(
+    ctx: BridgeContext,
+    settings: Settings,
+    messenger: FakeMessenger,
+    terminal: FakeTerminal,
+    project_cwd: Path,
+) -> None:
+    add_extra_topic(ctx, cwd=project_cwd)
+    add_session(ctx, pane_id="p1", cwd=project_cwd)
+
+    await handle_update(ctx, message(settings, text="привет", thread_id=EXTRA_THREAD_ID))
+
+    assert terminal.prompts == []
+    assert pending_texts(ctx.state) == {f"{project_cwd} #2": [with_note("привет")]}
+    [sent] = messenger.texts
+    assert sent.thread_id == EXTRA_THREAD_ID
+    assert sent.keyboard == launch_keyboard(thread_id=EXTRA_THREAD_ID)
+
+
+async def test_screen_in_extra_topic_reads_its_pane(
+    ctx: BridgeContext,
+    settings: Settings,
+    messenger: FakeMessenger,
+    terminal: FakeTerminal,
+    project_cwd: Path,
+) -> None:
+    add_extra_topic(ctx, cwd=project_cwd)
+    add_session(ctx, pane_id="p1", cwd=project_cwd)
+    add_session(ctx, pane_id="p2", cwd=project_cwd, topic_number=2)
+    terminal.screen = "экран"
+
+    await handle_update(ctx, message(settings, text="/screen", thread_id=EXTRA_THREAD_ID))
+
+    assert [pane_id for pane_id, _ in terminal.screen_reads] == ["p2"]
+    assert [sent.thread_id for sent in messenger.texts] == [EXTRA_THREAD_ID]
+
+
+async def test_launch_from_extra_topic_binds_new_pane_to_it(
+    ctx: BridgeContext,
+    settings: Settings,
+    terminal: FakeTerminal,
+    project_cwd: Path,
+) -> None:
+    add_extra_topic(ctx, cwd=project_cwd)
+    add_session(ctx, pane_id="p1", cwd=project_cwd)
+    await handle_update(ctx, message(settings, text="привет", thread_id=EXTRA_THREAD_ID))
+    terminal.new_tab_pane_id = "new-pane"
+
+    await handle_update(ctx, launch_press(settings, thread_id=EXTRA_THREAD_ID))
+
+    assert terminal.opened_tabs == [(project_cwd, "acme #2", "w1")]
+    assert ctx.state.sessions["new-pane"].topic_number == 2
+    assert terminal.prompts == [("new-pane", with_note("привет"))]
+    assert ctx.state.pending_launch == {}
+
+    await handle_hook_event(
+        ctx,
+        HookEvent(name="SessionStart", pane_id="new-pane", session_id="s9", cwd=project_cwd),
+    )
+
+    assert ctx.state.sessions["new-pane"].topic_number == 2
+
+
+async def test_unknown_agent_adopted_into_topic_where_text_was_written(
+    ctx: BridgeContext,
+    settings: Settings,
+    terminal: FakeTerminal,
+    project_cwd: Path,
+) -> None:
+    add_extra_topic(ctx, cwd=project_cwd)
+    add_session(ctx, pane_id="p1", cwd=project_cwd)
+    terminal.agents = [agent(pane_id="p1", cwd=project_cwd), agent(pane_id="live", cwd=project_cwd)]
+
+    await handle_update(ctx, message(settings, text="привет", thread_id=EXTRA_THREAD_ID))
+
+    assert ctx.state.sessions["live"].topic_number == 2
+    assert terminal.prompts == [("live", with_note("привет"))]
+
+
+async def test_renaming_extra_topic_updates_its_name(
+    ctx: BridgeContext, settings: Settings, project_cwd: Path
+) -> None:
+    add_extra_topic(ctx, cwd=project_cwd)
+
+    await handle_update(
+        ctx, topic_renamed(settings, name="acme — тесты", thread_id=EXTRA_THREAD_ID)
+    )
+
+    project = ctx.state.projects[str(project_cwd)]
+    assert project.extra_topics[2].name == "acme — тесты"
+    assert project.name == "acme"
+
+
+async def test_restart_resumes_own_conversation_and_replies_in_its_topic(
+    ctx: BridgeContext,
+    settings: Settings,
+    messenger: FakeMessenger,
+    terminal: FakeTerminal,
+    project_cwd: Path,
+) -> None:
+    add_extra_topic(ctx, cwd=project_cwd)
+    add_session(ctx, pane_id="p1", cwd=project_cwd)
+    add_session(ctx, pane_id="p2", cwd=project_cwd, topic_number=2, session_id="s2")
+    terminal.agents = [
+        agent(pane_id="p1", cwd=project_cwd),
+        agent(pane_id="p2", cwd=project_cwd),
+    ]
+
+    await handle_update(ctx, message(settings, text="/restart", thread_id=EXTRA_THREAD_ID))
+
+    assert terminal.prompts == [("p2", "/exit")]
+    assert terminal.started == [("p2", False, "s2")]
+    assert [(sent.thread_id, sent.rich.text) for sent in messenger.texts] == [
+        (EXTRA_THREAD_ID, "Claude перезапущен")
+    ]
+
+
+async def test_launch_resumes_last_conversation_of_topic(
+    ctx: BridgeContext,
+    settings: Settings,
+    terminal: FakeTerminal,
+    project_cwd: Path,
+) -> None:
+    add_extra_topic(ctx, cwd=project_cwd)
+    ctx.state.projects[str(project_cwd)].memory[2] = TopicMemory(pane_id="gone", session_id="s2")
+    terminal.new_tab_pane_id = "new-pane"
+
+    await handle_update(ctx, launch_press(settings, thread_id=EXTRA_THREAD_ID))
+
+    assert terminal.started == [("new-pane", False, "s2")]
+    memory = ctx.state.projects[str(project_cwd)].memory[2]
+    assert memory == TopicMemory(pane_id="new-pane", session_id="s2")
+
+
+async def test_launch_with_lost_conversation_forgets_it(
+    ctx: BridgeContext,
+    settings: Settings,
+    terminal: FakeTerminal,
+    project_cwd: Path,
+) -> None:
+    add_extra_topic(ctx, cwd=project_cwd)
+    ctx.state.projects[str(project_cwd)].memory[2] = TopicMemory(pane_id="gone", session_id="s2")
+    terminal.new_tab_pane_id = "new-pane"
+    terminal.start_results = [False, True]
+
+    await handle_update(ctx, launch_press(settings, thread_id=EXTRA_THREAD_ID))
+
+    assert terminal.started == [("new-pane", False, "s2"), ("new-pane", False, None)]
+    memory = ctx.state.projects[str(project_cwd)].memory[2]
+    assert memory == TopicMemory(pane_id="new-pane", session_id=None)
+
+
+async def test_status_names_session_topic(
+    ctx: BridgeContext,
+    settings: Settings,
+    messenger: FakeMessenger,
+    terminal: FakeTerminal,
+    project_cwd: Path,
+) -> None:
+    add_extra_topic(ctx, cwd=project_cwd)
+    add_session(ctx, pane_id="p1", cwd=project_cwd)
+    add_session(ctx, pane_id="p2", cwd=project_cwd, topic_number=2)
+    terminal.agents = [
+        agent(pane_id="p1", cwd=project_cwd, status="done", title="тесты"),
+        agent(pane_id="p2", cwd=project_cwd, status="working", title="рефакторинг"),
+        agent(pane_id="p3", cwd=project_cwd, status="idle", title="чужой"),
+    ]
+
+    await handle_update(ctx, message(settings, text="/status", thread_id=None))
+
+    [summary] = messenger.texts
+    assert summary.rich.text == (
+        "acme — закончил — тесты\n"
+        "acme #2 — работает — рефакторинг\n"
+        "acme — закончил — чужой (без моста)\n"
+        "Режим: за Mac"
+    )

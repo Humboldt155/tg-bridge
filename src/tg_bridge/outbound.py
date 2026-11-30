@@ -31,6 +31,7 @@ from tg_bridge.routing import (
 )
 from tg_bridge.state import Session, StoredQuestion
 from tg_bridge.telegram_api import TelegramError
+from tg_bridge.topics import pick_topic, remember, topic_title
 
 LINE_BREAK = "\n"
 MAX_FILE_BYTES = 50 * 1024 * 1024
@@ -58,7 +59,7 @@ async def handle_hook_event(ctx: BridgeContext, event: HookEvent) -> None:
                     # После /clear Claude Code сразу шлёт SessionStart в ту же панель:
                     # сессию сохраняем, чтобы тема, ведущий и последний ответ пережили очистку.
                     if event.reason != "clear":
-                        del ctx.state.sessions[event.pane_id]
+                        ctx.forget_session(pane_id=event.pane_id)
                 case "UserPromptSubmit":
                     await _on_user_prompt(ctx, session=session, event=event)
                 case "PreToolUse" if event.tool_name in PROMPT_TOOLS:
@@ -78,8 +79,19 @@ async def handle_hook_event(ctx: BridgeContext, event: HookEvent) -> None:
                     await close_question(ctx, session=session)
                     await _on_stop(ctx, session=session, event=event)
     finally:
+        _remember_topic(ctx, pane_id=event.pane_id)
         # Сохраняем и при сбое отправки: память уже изменена, диск не должен отставать.
         ctx.save()
+
+
+def _remember_topic(ctx: BridgeContext, *, pane_id: str) -> None:
+    """После /clear у сессии новый session_id: кнопка «Запустить» должна продолжить его."""
+    session = ctx.state.sessions.get(pane_id)
+    if session is None:
+        return
+    project = ctx.state.projects.get(str(session.cwd))
+    if project is not None:
+        remember(project, session=session)
 
 
 async def _register_session(ctx: BridgeContext, *, event: HookEvent) -> Session:
@@ -100,8 +112,10 @@ async def _register_session(ctx: BridgeContext, *, event: HookEvent) -> Session:
         cwd=cwd,
         started_at=ctx.now(),
     )
+    project = await ctx.ensure_project(cwd=cwd)
+    session.topic_number = pick_topic(ctx.state, project=project, pane_id=event.pane_id)
     ctx.state.sessions[event.pane_id] = session
-    await ctx.ensure_topic(cwd=cwd)
+    await ctx.ensure_topic(cwd=cwd, topic_number=session.topic_number)
     return session
 
 
@@ -113,8 +127,12 @@ async def _on_session_start(ctx: BridgeContext, *, session: Session, event: Hook
     # остаются у проекта, иначе появилась бы тема подпапки.
     if not event.cwd.is_relative_to(session.cwd):
         session.cwd = event.cwd
+        # Тема прежнего проекта сессии больше не принадлежит.
+        new_project = await ctx.ensure_project(cwd=session.cwd)
+        session.topic_number = pick_topic(ctx.state, project=new_project, pane_id=session.pane_id)
     session.open_turns = 0
-    project = await ctx.ensure_topic(cwd=session.cwd)
+    project = await ctx.ensure_project(cwd=session.cwd)
+    await ctx.ensure_topic(cwd=session.cwd, topic_number=session.topic_number)
     # Имя сессии Rex нужно для подписи ответов, сессия Rex — для кнопки «Запустить».
     # Это необязательно: сбой Rex не должен мешать регистрации сессии.
     try:
@@ -175,7 +193,7 @@ async def send_answer(ctx: BridgeContext, session: Session, *, silent: bool = Fa
     if not answer or not answer.strip():
         return
 
-    header = session_header(ctx.state.sessions.values(), session=session)
+    header = session_header(ctx.state, session=session)
     footer = (
         f"⏳ фоновых задач: {session.last_answer_tasks}"
         if session.last_answer_tasks > 0
@@ -196,12 +214,16 @@ async def send_answer(ctx: BridgeContext, session: Session, *, silent: bool = Fa
 
     try:
         for message in messages:
-            await ctx.send_to_project(cwd=session.cwd, rich=message, silent=silent)
+            await ctx.send_to_topic(
+                cwd=session.cwd, topic_number=session.topic_number, rich=message, silent=silent
+            )
         if as_file:
-            project = await ctx.ensure_topic(cwd=session.cwd)
-            await ctx.send_document_to_project(
+            project = await ctx.ensure_project(cwd=session.cwd)
+            title = topic_title(project, topic_number=session.topic_number)
+            await ctx.send_document_to_topic(
                 cwd=session.cwd,
-                filename=project.name.replace("/", "-") + ".md",
+                topic_number=session.topic_number,
+                filename=title.replace("/", "-") + ".md",
                 content=answer.encode("utf-8"),
                 silent=silent,
             )
@@ -221,7 +243,9 @@ def _failure_detail(error: Exception) -> str:
 async def _report_failed_answer(ctx: BridgeContext, *, session: Session, error: Exception) -> None:
     notice = f"⚠️ Ответ не отправлен: {_failure_detail(error)}. Посмотри экран: /screen"
     try:
-        await ctx.send_to_project(cwd=session.cwd, rich=plain(notice))
+        await ctx.send_to_topic(
+            cwd=session.cwd, topic_number=session.topic_number, rich=plain(notice)
+        )
     except Exception as notice_error:
         logger.warning(
             "Уведомление о сбое ответа в тему %s не отправлено: %s",
@@ -232,7 +256,7 @@ async def _report_failed_answer(ctx: BridgeContext, *, session: Session, error: 
 
 
 async def handle_send_file(ctx: BridgeContext, request: SendFileRequest) -> str | None:
-    """None — файл ушёл в тему проекта, иначе текст ошибки для `tg-send`. Режим «ушёл» не влияет."""
+    """None — файл ушёл в тему сессии, иначе текст ошибки для `tg-send`. Режим «ушёл» не влияет."""
     session = ctx.state.sessions.get(request.pane_id)
     if session is None:
         return "сессия не зарегистрирована в мосте"
@@ -253,8 +277,12 @@ async def handle_send_file(ctx: BridgeContext, request: SendFileRequest) -> str 
     # Telegram принимает подпись до 1024 символов.
     caption = request.caption[:MAX_CAPTION] if request.caption else request.caption
     try:
-        await ctx.send_document_to_project(
-            cwd=session.cwd, filename=path.name, content=content, caption=caption
+        await ctx.send_document_to_topic(
+            cwd=session.cwd,
+            topic_number=session.topic_number,
+            filename=path.name,
+            content=content,
+            caption=caption,
         )
     except Exception as error:  # контракт: ошибка уходит в tg-send строкой
         return f"не удалось отправить файл: {error}"

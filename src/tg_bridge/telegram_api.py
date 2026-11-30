@@ -158,6 +158,11 @@ class TelegramClient:
             },
         )
 
+    async def send_typing(self, *, thread_id: int | None) -> None:
+        payload: dict[str, Any] = {"chat_id": self._chat_id, "action": "typing"}
+        self._add_common(payload, thread_id=thread_id, silent=False)
+        await self._call_quietly("sendChatAction", payload)
+
     async def clear_keyboard(self, *, message_id: int) -> None:
         await self._call_quietly(
             "editMessageReplyMarkup",

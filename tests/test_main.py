@@ -641,3 +641,30 @@ async def test_run_accepts_existing_socket_dir(
 
     with pytest.raises(SocketDirChecked):
         await run(settings)
+
+
+async def test_watcher_shows_typing_even_while_project_queue_is_busy(
+    queued_ctx: BridgeContext,
+    workspace: Path,
+    messenger: FakeMessenger,
+    terminal: FakeTerminal,
+    queue_dispatcher: QueueDispatcher,
+) -> None:
+    cwd = add_project(queued_ctx, workspace, name="a", thread_id=THREAD_A)
+    add_session(queued_ctx, pane_id="pa", cwd=cwd)
+    queued_ctx.state.away = True
+    terminal.agents = [agent(pane_id="pa", cwd=cwd, status="working")]
+    release = asyncio.Event()
+
+    async def busy() -> None:
+        await release.wait()
+
+    await queue_dispatcher.submit(key=str(cwd), job=busy)
+    queued: set[str] = set()
+
+    await watch_once(queued_ctx, queued=queued)
+    await watch_once(queued_ctx, queued=queued)
+
+    assert messenger.typing == [THREAD_A, THREAD_A]
+    release.set()
+    await queue_dispatcher.drain()

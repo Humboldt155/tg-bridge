@@ -350,6 +350,23 @@ async def test_set_reaction_payload(bot_api: FakeBotApi, clock: FakeClock) -> No
     }
 
 
+@pytest.mark.parametrize(
+    ("thread_id", "expected"),
+    [
+        pytest.param(7, {"chat_id": CHAT_ID, "action": "typing", "message_thread_id": 7}, id="topic"),
+        pytest.param(None, {"chat_id": CHAT_ID, "action": "typing"}, id="general_topic"),
+    ],
+)
+async def test_send_typing_payload(
+    thread_id: int | None, expected: dict[str, Any], bot_api: FakeBotApi, clock: FakeClock
+) -> None:
+    client = make_client(bot_api=bot_api, clock=clock)
+
+    await client.send_typing(thread_id=thread_id)
+
+    assert bot_api.json_of(bot_api.calls("sendChatAction")[0]) == expected
+
+
 async def test_clear_keyboard_payload(bot_api: FakeBotApi, clock: FakeClock) -> None:
     client = make_client(bot_api=bot_api, clock=clock)
 

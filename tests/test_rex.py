@@ -231,22 +231,40 @@ async def test_open_tab_without_pane_in_reply_raises_rex_error(fake_rex: FakeRex
         await make_client(fake_rex).open_tab(cwd=Path("/tmp/x"), label="x", workspace_id=None)
 
 
+RESUME_ID = "0b1c2d3e-0000-4000-8000-000000000001"
+
+
 @pytest.mark.parametrize(
-    ("launch_args", "continue_session", "expected_command"),
+    ("launch_args", "continue_session", "resume_session_id", "expected_command"),
     [
-        pytest.param(None, True, "claude --continue", id="continue"),
-        pytest.param(None, False, "claude", id="fresh"),
-        pytest.param(["--model", "opus"], True, "claude --model opus --continue", id="launch_args_then_continue"),
+        pytest.param(None, True, None, "claude --continue", id="continue"),
+        pytest.param(None, False, None, "claude", id="fresh"),
+        pytest.param(
+            ["--model", "opus"], True, None, "claude --model opus --continue", id="launch_args_then_continue"
+        ),
         pytest.param(
             ["--append-system-prompt", "Отвечай кратко"],
             False,
+            None,
             "claude --append-system-prompt 'Отвечай кратко'",
             id="argument_with_space_is_quoted",
+        ),
+        pytest.param(None, False, RESUME_ID, f"claude --resume {RESUME_ID}", id="resume"),
+        pytest.param(
+            ["--model", "opus"],
+            False,
+            RESUME_ID,
+            f"claude --model opus --resume {RESUME_ID}",
+            id="launch_args_then_resume",
         ),
     ],
 )
 async def test_start_claude_types_command_and_waits_for_agent(
-    fake_rex: FakeRex, launch_args: list[str] | None, continue_session: bool, expected_command: str
+    fake_rex: FakeRex,
+    launch_args: list[str] | None,
+    continue_session: bool,
+    resume_session_id: str | None,
+    expected_command: str,
 ) -> None:
     respond_to_probes(
         fake_rex,
@@ -257,7 +275,7 @@ async def test_start_claude_types_command_and_waits_for_agent(
     )
 
     started = await make_client(fake_rex, launch_args=launch_args).start_claude(
-        pane_id=PANE, continue_session=continue_session
+        pane_id=PANE, continue_session=continue_session, resume_session_id=resume_session_id
     )
 
     assert started is True
